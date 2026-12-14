@@ -1136,7 +1136,7 @@ index 000000000..e7f4f89ee
 +MODULE_LICENSE("GPL V2");
 \ No newline at end of file
 diff --git a/drivers/mtd/spi-nor/core.c b/drivers/mtd/spi-nor/core.c
-index b189543bf..733857762 100644
+index b189543bf..84f02dc7b 100644
 --- a/drivers/mtd/spi-nor/core.c
 +++ b/drivers/mtd/spi-nor/core.c
 @@ -25,6 +25,9 @@
@@ -1169,7 +1169,49 @@ index b189543bf..733857762 100644
  		code = SPINOR_OP_RDEAR;
  	else
  		return -EINVAL;
-@@ -3868,6 +3873,7 @@ static int spi_nor_init(struct spi_nor *nor)
+@@ -2265,6 +2270,32 @@ static const struct flash_info *spi_nor_match_id(struct spi_nor *nor,
+ 	return NULL;
+ }
+ 
++/*
++ * Winbond: Read Unique ID (4Bh) returns four dummy bytes and a 64-bit id.
++ * The dummy bytes are clocked in as data, which every controller can do.
++ * Userspace takes the board serial number from this log line.
++ */
++static void spi_nor_winbond_print_uid(struct spi_nor *nor)
++{
++	struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(0x4b, 1),
++					  SPI_MEM_OP_NO_ADDR,
++					  SPI_MEM_OP_NO_DUMMY,
++					  SPI_MEM_OP_DATA_IN(12, NULL, 1));
++	u8 *uid;
++
++	if (!nor->spimem)
++		return;
++
++	uid = kmalloc(12, GFP_KERNEL);
++	if (!uid)
++		return;
++
++	op.data.buf.in = uid;
++	if (!spi_mem_exec_op(nor->spimem, &op))
++		dev_info(nor->dev, "SPI-NOR-UniqueID %*phN\n", 8, &uid[4]);
++	kfree(uid);
++}
++
+ static const struct flash_info *spi_nor_detect(struct spi_nor *nor)
+ {
+ 	const struct flash_info *info;
+@@ -2283,6 +2314,8 @@ static const struct flash_info *spi_nor_detect(struct spi_nor *nor)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	info = spi_nor_match_id(nor, id);
++	if (info && id[0] == CFI_MFR_WINBND)
++		spi_nor_winbond_print_uid(nor);
+ 
+ 	/* Fallback to a generic flash described only by its SFDP data. */
+ 	if (!info) {
+@@ -3868,6 +3901,7 @@ static int spi_nor_init(struct spi_nor *nor)
  	if (nor->info->id->bytes[0] == CFI_MFR_ATMEL ||
  	    nor->info->id->bytes[0] == CFI_MFR_INTEL ||
  	    nor->info->id->bytes[0] == CFI_MFR_SST ||
