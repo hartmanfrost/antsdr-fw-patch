@@ -1,62 +1,18 @@
-target=$1
+#!/bin/sh
+# Apply the board patches on top of the plutosdr-fw v0.40 submodule tree.
+# Usage: sh patch.sh ant
+set -e
+target=${1:-ant}
+dir="$(cd "$(dirname "$0")" && pwd)/patch/${target}"
+[ -d "$dir" ] || { echo "no patches for target '${target}' on this branch (only: ant)"; exit 1; }
 
-cp ./patch/*v0.39-v1.patch ./plutosdr-fw/hdl
-cp ./patch/${target}/*linux.patch	./plutosdr-fw/linux
-cp ./patch/${target}/*buildroot.patch	./plutosdr-fw/buildroot
-cp ./patch/${target}/*scripts.patch ./plutosdr-fw/
-cp ./patch/${target}/*uboot.patch	./plutosdr-fw/u-boot-xlnx
+apply() { # <tree> <patch>
+	echo "== $1: $(basename "$2")"
+	git -C "$1" apply --check "$2"
+	git -C "$1" apply "$2"
+}
 
-echo "Patch check..."
-cd ./plutosdr-fw/hdl
-git apply --stat *.patch
-git apply --check *.patch
-cd ../..
-
-cd ./plutosdr-fw/u-boot-xlnx
-git apply --stat *.patch
-git apply --check *.patch
-cd ../..
-
-cd ./plutosdr-fw/linux
-git apply --stat *.patch
-git apply --check *.patch
-cd ../..
-
-cd ./plutosdr-fw/buildroot
-git apply --stat *.patch
-git apply --check *.patch
-cd ../..
-
-cd ./plutosdr-fw/
-git apply --stat *.patch
-git apply --check *.patch
-cd ../
-
-echo "Patch..."
-cd ./plutosdr-fw/hdl
-git apply *.patch
-rm -rf *.patch
-cd ../..
-
-cd ./plutosdr-fw/u-boot-xlnx
-git apply *.patch
-rm -rf *.patch
-cd ../..
-
-cd ./plutosdr-fw/linux
-git apply *.patch
-rm -rf *.patch
-cd ../..
-
-cd ./plutosdr-fw/buildroot
-git apply *.patch
-rm -rf *.patch
-cd ../..
-
-cd ./plutosdr-fw/
-git apply *.patch
-rm -rf *.patch
-cd ../
-
-echo "patch finish"
-
+apply plutosdr-fw/linux        "$dir/0001-linux-add-ant-support.patch"
+apply plutosdr-fw/br2-external "$dir/0001-br2-external-add-ant-board.patch"
+apply plutosdr-fw              "$dir/0001-plutosdr-fw-add-ant-target.patch"
+echo "Patched. Build: cd plutosdr-fw && make TARGET=${target} XSA_FILE=/path/to/system_top.xsa"
