@@ -1,0 +1,4170 @@
+diff --git a/library/axi_vcxo_ctrl/Makefile b/library/axi_vcxo_ctrl/Makefile
+new file mode 100644
+index 0000000..4255cc8
+--- /dev/null
++++ b/library/axi_vcxo_ctrl/Makefile
+@@ -0,0 +1,15 @@
++####################################################################################
++### SPDX short identifier: BSD-1-Clause
++## ANTSDR (ant, e200, e310v2) VCXO control core, packaged in the ADI library layout.
++####################################################################################
++
++LIBRARY_NAME := axi_vcxo_ctrl
++
++XILINX_DEPS += axi_vcxo_ctrl_v1_0.v
++XILINX_DEPS += axi_vcxo_ctrl_v1_0_S00_AXI.v
++XILINX_DEPS += b205_ref_pll.v
++XILINX_DEPS += ltc2630_spi.v
++XILINX_DEPS += ad5662_auto_spi.v
++XILINX_DEPS += axi_vcxo_ctrl_ip.tcl
++
++include ../scripts/library.mk
+diff --git a/library/axi_vcxo_ctrl/README.md b/library/axi_vcxo_ctrl/README.md
+new file mode 100644
+index 0000000..722fda2
+--- /dev/null
++++ b/library/axi_vcxo_ctrl/README.md
+@@ -0,0 +1,54 @@
++# axi_vcxo_ctrl
++
++VCXO disciplining core of the ANTSDR boards (projects `ant`, `e200`,
++`e310v2`). It locks the on-board 40 MHz VCXO to an external 10 MHz or PPS
++reference (or to the GPS PPS) and drives the VCXO tuning DAC over SPI.
++
++Origin: MicroPhase's ANTSDR firmware (`plutosdr-fw` v0.39 patch set). The
++Verilog sources are kept unchanged. `b205_ref_pll.v` and
++`ad5662_auto_spi.v` come from Ettus Research's B205mini design and carry
++their own license headers (LGPL-3.0-or-later); the other three files carry
++no license header.
++
++## Packaging
++
++`make` in this directory runs `axi_vcxo_ctrl_ip.tcl` in Vivado and produces
++`component.xml` and `xgui/` (build products, not kept in git). The resulting
++VLNV is `analog.com:user:axi_vcxo_ctrl:1.0`; the original package used
++`user.org:user:axi_vcxo_ctrl:1.0`.
++
++## Interface
++
++| Port | Dir | Notes |
++|------|-----|-------|
++| `s00_axi` | AXI4-Lite slave | 8 x 32-bit registers (5 address bits), 4 KiB address block |
++| `CLK_40MHz_FPGA` | in | VCXO output; feeds an internal PLLE2_ADV (200 MHz + 40 MHz) |
++| `CLKIN_10MHz`, `PPS_IN`, `PPS_GPS` | in | reference inputs, selected by register |
++| `CLK_40M_DAC_nSYNC/SCLK/DIN` | out | tuning DAC SPI |
++| `PPS_LED`, `PPS_LOCKED`, `REF_10M_LOCKED` | out | status |
++
++Parameter `DEVICE`: `LTC2630` (default; ant, e200) or `AD5660` (e310v2).
++
++## Registers (byte offsets)
++
++As used by the Linux driver `ad5660_mp`:
++
++| Offset | Content |
++|--------|---------|
++| 0x00 | DAC mode, bit 0 (1: DAC follows the user value, 0: DAC driven by the reference loop) |
++| 0x04 | DAC user value [15:0] |
++| 0x08 | DAC value currently applied [15:0] (read only) |
++| 0x0c | reference select [1:0] (0: 10 MHz, 1: PPS_IN, 2: PPS_GPS) |
++| 0x10 | reference loop locked, bit 0 (read only) |
++| 0x14-0x1c | scratch registers, unused |
++
++The driver writes mode 1 and user value 23000 at probe. In mode 0 the loop
++starts from the built-in default 42580.
++
++## Known limitations of the original HDL
++
++- The register outputs cross from the AXI clock into the PLL's 200 MHz
++  domain without synchronizers.
++- The PLLE2_ADV feedback (CLKFBOUT/CLKFBIN) is not connected in the source.
++- No clock constraint is shipped for `CLK_40MHz_FPGA`, so the 200 MHz domain
++  is not timed (see the project READMEs).
+diff --git a/library/axi_vcxo_ctrl/ad5662_auto_spi.v b/library/axi_vcxo_ctrl/ad5662_auto_spi.v
+new file mode 100644
+index 0000000..d9f2e53
+--- /dev/null
++++ b/library/axi_vcxo_ctrl/ad5662_auto_spi.v
+@@ -0,0 +1,99 @@
++//
++// Copyright 2015 Ettus Research
++// Copyright 2018 Ettus Research, a National Instruments Company
++//
++// SPDX-License-Identifier: LGPL-3.0-or-later
++//
++// The AD5662 DAC serial interface uses 24-bit transfers to encode 16-bits
++// of actual data, two bits for power-down mode, and six pad bits. This
++// module stores a copy of the last-programmed value, and will generate a
++// serial stream if ever the input word (dat) changes. It will ignore
++// changes to (dat) while it is busy with a serial update.
++//
++module ad5662_auto_spi
++(
++  input clk,
++  input [15:0] dat,
++  output reg sclk,
++  output reg mosi,
++  output reg sync_n
++);
++  // initialize ldat to 0, thus forcing
++  // a reload on init.
++  reg [15:0] ldat = 16'd0;
++  wire upd = (dat != ldat); // new data present, need to update hw
++
++  reg [23:0] shft=24'b0;
++  wire [23:0] nxt_shft;
++
++  // clock cycle counter to throttle generated spi cycles
++  // allowing one spi clock cycle every 16 cycles of clk, with clk at 200 MHz
++  // gives a spi clock rate of 12 MHz. This can be made more sophisticated
++  // or parameterized, if more flexibility in clk is needed, of course.
++  reg [3:0] ccnt=4'b0;
++  wire [3:0] nxt_ccnt = ccnt + 1'b1;
++  wire half = ccnt==4'b1000;
++  wire full = ccnt==4'b1111;
++  reg sena, hena;
++  wire cena;
++  always @(posedge clk) if (cena) ccnt <= nxt_ccnt;
++  always @(posedge clk) sena <= full; // state updates and rising sclk
++  always @(posedge clk) hena <= half; // for falling sclk
++
++  // transfer state counter
++  reg [4:0] scnt = 5'b0;
++  reg [4:0] nxt_scnt;
++  always @(posedge clk) begin
++    if (sena) begin
++      scnt <= nxt_scnt;
++      shft <= nxt_shft;
++      mosi <= shft[23];
++    end
++  end
++
++
++  // 32 possible states - more than enough to shift-out 24 bits and manage
++  // the sync_n line
++
++  // particular scnt values of interest
++  localparam READY=5'b00000; // waiting for new data
++  localparam DCAPT=5'b00001; // new data transfers into ldat
++  localparam SYNCL=5'b00010; // assert sync_n low
++  localparam SYNCH=5'b11011; // return sync_n high
++
++  assign cena = upd | scnt != READY;
++
++  always @(scnt or upd)
++  begin
++    case (scnt)
++    READY:
++      nxt_scnt = upd ? DCAPT : READY;
++    SYNCH:
++      nxt_scnt = READY;
++    default:
++      nxt_scnt = scnt + 1'b1;
++    endcase
++  end
++
++  // note: defining the power-down mode bits to 00 for "normal operation"
++  assign nxt_shft = (scnt == SYNCL) ? { 8'b000000_00, ldat } : { shft[22:0], 1'b0 };
++
++  // Update ldat when dat has changed, but only if READY.
++  // Changes to dat arriving faster than can be kept up with here are ignored
++  // until the cycle-in-progress is completed.
++  wire ldat_ena = sena & (scnt == DCAPT);
++  always @(posedge clk) begin
++    if (ldat_ena) ldat <= dat;
++  end
++
++  // keep the sync_n line low when idle to minimize power consumption
++  // it gets brought high just before beginning each transaction
++  wire nxt_sync_n = (scnt==SYNCL) | (scnt==SYNCH);
++  always @(posedge clk) if (sena) sync_n <= nxt_sync_n;
++
++  reg sclk_go;
++  always @(posedge clk) sclk_go <= (scnt > SYNCL);
++  wire nxt_sclk = ~sclk_go ? 1'b1 : ~sclk;
++  always @(posedge clk) if (sena | hena) sclk <= nxt_sclk;
++
++endmodule
+diff --git a/library/axi_vcxo_ctrl/axi_vcxo_ctrl_ip.tcl b/library/axi_vcxo_ctrl/axi_vcxo_ctrl_ip.tcl
+new file mode 100644
+index 0000000..691769c
+--- /dev/null
++++ b/library/axi_vcxo_ctrl/axi_vcxo_ctrl_ip.tcl
+@@ -0,0 +1,93 @@
++###############################################################################
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# VCXO control core of the ANTSDR boards (ant, e200, e310v2).
++#
++# The HDL comes from MicroPhase's ANTSDR firmware (plutosdr-fw v0.39 patch set),
++# where the core was shipped as a pre-packaged component.xml + xgui. Here it is
++# packaged by this script at build time, like every other core in the library;
++# component.xml and xgui/ are build products and are not kept in git.
++#
++# The bus interface keeps MicroPhase's names (s00_axi, s00_axi_aclk,
++# s00_axi_aresetn) so the block design and the register layout used by the
++# Linux driver (ad5660_mp, base 0x43c00000) stay unchanged.
++
++source ../../scripts/adi_env.tcl
++source $ad_hdl_dir/library/scripts/adi_ip_xilinx.tcl
++
++adi_ip_create axi_vcxo_ctrl
++adi_ip_files axi_vcxo_ctrl [list \
++  "ltc2630_spi.v" \
++  "ad5662_auto_spi.v" \
++  "b205_ref_pll.v" \
++  "axi_vcxo_ctrl_v1_0_S00_AXI.v" \
++  "axi_vcxo_ctrl_v1_0.v" ]
++
++# adi_ip_properties expects s_axi_* port names; this core uses s00_axi_*, so
++# package with the lite variant and declare the AXI4-Lite slave explicitly.
++adi_ip_properties_lite axi_vcxo_ctrl
++
++set cc [ipx::current_core]
++
++set_property display_name {ANTSDR VCXO control} $cc
++set_property description {Disciplines the 40 MHz VCXO from 10 MHz / PPS and drives the VCXO tuning DAC} $cc
++
++ipx::infer_bus_interface {\
++  s00_axi_awvalid \
++  s00_axi_awaddr \
++  s00_axi_awprot \
++  s00_axi_awready \
++  s00_axi_wvalid \
++  s00_axi_wdata \
++  s00_axi_wstrb \
++  s00_axi_wready \
++  s00_axi_bvalid \
++  s00_axi_bresp \
++  s00_axi_bready \
++  s00_axi_arvalid \
++  s00_axi_araddr \
++  s00_axi_arprot \
++  s00_axi_arready \
++  s00_axi_rvalid \
++  s00_axi_rdata \
++  s00_axi_rresp \
++  s00_axi_rready} \
++xilinx.com:interface:aximm_rtl:1.0 $cc
++
++ipx::infer_bus_interface s00_axi_aclk xilinx.com:signal:clock_rtl:1.0 $cc
++ipx::infer_bus_interface s00_axi_aresetn xilinx.com:signal:reset_rtl:1.0 $cc
++
++# The inferred interfaces take the port prefix as their name: s00_axi,
++# s00_axi_aclk and s00_axi_aresetn. ad_cpu_interconnect finds the clock and
++# reset of s00_axi through ASSOCIATED_BUSIF / ASSOCIATED_RESET below.
++
++ipx::add_memory_map {s00_axi} $cc
++set_property slave_memory_map_ref {s00_axi} [ipx::get_bus_interfaces s00_axi -of_objects $cc]
++ipx::add_address_block {reg0} [ipx::get_memory_maps s00_axi -of_objects $cc]
++# Five 32-bit registers; one 4 KiB page, as in the original package.
++set_property range 4096 [ipx::get_address_blocks reg0 \
++  -of_objects [ipx::get_memory_maps s00_axi -of_objects $cc]]
++
++ipx::associate_bus_interfaces -busif s00_axi -clock s00_axi_aclk $cc
++ipx::associate_bus_interfaces -clock s00_axi_aclk -reset s00_axi_aresetn $cc
++
++set reset_polarity [ipx::get_bus_parameters POLARITY \
++  -of_objects [ipx::get_bus_interfaces s00_axi_aresetn -of_objects $cc]]
++if {$reset_polarity eq ""} {
++  set reset_polarity [ipx::add_bus_parameter POLARITY \
++    [ipx::get_bus_interfaces s00_axi_aresetn -of_objects $cc]]
++}
++set_property value ACTIVE_LOW $reset_polarity
++
++# DEVICE selects the VCXO tuning DAC driver inside b205_ref_pll: LTC2630
++# (ant, e200) or AD5660 (e310v2). The third branch of the original source
++# (AD5640) instantiates a module that was never shipped, so it is not offered.
++set_property -dict [list \
++  value_validation_type list \
++  value_validation_list {LTC2630 AD5660} \
++] [ipx::get_user_parameters DEVICE -of_objects $cc]
++
++ipx::create_xgui_files $cc
++ipx::update_checksums $cc
++ipx::save_core $cc
+diff --git a/library/axi_vcxo_ctrl/axi_vcxo_ctrl_v1_0.v b/library/axi_vcxo_ctrl/axi_vcxo_ctrl_v1_0.v
+new file mode 100644
+index 0000000..10befcf
+--- /dev/null
++++ b/library/axi_vcxo_ctrl/axi_vcxo_ctrl_v1_0.v
+@@ -0,0 +1,175 @@
++
++`timescale 1 ns / 1 ps
++
++	module axi_vcxo_ctrl #
++	(
++		// Users to add parameters here
++		parameter DEVICE="LTC2630",
++
++		// User parameters ends
++		// Do not modify the parameters beyond this line
++
++
++		// Parameters of Axi Slave Bus Interface S00_AXI
++		parameter integer C_S00_AXI_DATA_WIDTH	= 32,
++		parameter integer C_S00_AXI_ADDR_WIDTH	= 5
++	)
++	(
++		// Users to add ports here
++		input  wire	 			CLK_40MHz_FPGA  ,
++		// PPS or 10 MHz (need to choose from SW)
++		input  wire             PPS_IN          ,
++		input  wire             CLKIN_10MHz     ,
++		input  wire             PPS_GPS         ,
++		output wire             PPS_LED         ,
++		output wire             PPS_LOCKED      ,
++		output wire             REF_10M_LOCKED  ,
++		output wire             CLK_40M_DAC_nSYNC,
++		output wire             CLK_40M_DAC_SCLK ,
++		output wire             CLK_40M_DAC_DIN ,
++
++		// User ports ends
++		// Do not modify the ports beyond this line
++
++
++		// Ports of Axi Slave Bus Interface S00_AXI
++		input wire  s00_axi_aclk,
++		input wire  s00_axi_aresetn,
++		input wire [C_S00_AXI_ADDR_WIDTH-1 : 0] s00_axi_awaddr,
++		input wire [2 : 0] s00_axi_awprot,
++		input wire  s00_axi_awvalid,
++		output wire  s00_axi_awready,
++		input wire [C_S00_AXI_DATA_WIDTH-1 : 0] s00_axi_wdata,
++		input wire [(C_S00_AXI_DATA_WIDTH/8)-1 : 0] s00_axi_wstrb,
++		input wire  s00_axi_wvalid,
++		output wire  s00_axi_wready,
++		output wire [1 : 0] s00_axi_bresp,
++		output wire  s00_axi_bvalid,
++		input wire  s00_axi_bready,
++		input wire [C_S00_AXI_ADDR_WIDTH-1 : 0] s00_axi_araddr,
++		input wire [2 : 0] s00_axi_arprot,
++		input wire  s00_axi_arvalid,
++		output wire  s00_axi_arready,
++		output wire [C_S00_AXI_DATA_WIDTH-1 : 0] s00_axi_rdata,
++		output wire [1 : 0] s00_axi_rresp,
++		output wire  s00_axi_rvalid,
++		input wire  s00_axi_rready
++	);
++
++
++	wire  	[0:0]	dac_mode 			;
++	wire 	[15:0]	dac_user_set_value	;
++	wire 	[15:0]	dac_dyn_value 		;
++	wire  	[1:0]	dac_ref_sel 		;
++	wire 			dac_locked 			;
++
++	wire 		clk_200M;
++	wire 		clk_40M;
++	wire 		plllck;
++	wire 		ref_sync 	;
++	wire 		ref_ext_pll_locked;
++	wire 		ref_is_10M;
++	wire 		ref_is_pps;
++	wire [15:0]	dyn_dac_value	;
++
++
++// Instantiation of Axi Bus Interface S00_AXI
++	axi_vcxo_ctrl_v1_0_S00_AXI # ( 
++		.C_S_AXI_DATA_WIDTH(C_S00_AXI_DATA_WIDTH),
++		.C_S_AXI_ADDR_WIDTH(C_S00_AXI_ADDR_WIDTH)
++	) axi_vcxo_ctrl_v1_0_S00_AXI_inst (
++		.dac_mode(dac_mode) 			,
++		.dac_user_set_value(dac_user_set_value)	,
++		.dac_dyn_value(dyn_dac_value) 		,
++		.dac_ref_sel(dac_ref_sel) 		,
++		.dac_locked(ref_ext_pll_locked) 			,
++		.S_AXI_ACLK(s00_axi_aclk),
++		.S_AXI_ARESETN(s00_axi_aresetn),
++		.S_AXI_AWADDR(s00_axi_awaddr),
++		.S_AXI_AWPROT(s00_axi_awprot),
++		.S_AXI_AWVALID(s00_axi_awvalid),
++		.S_AXI_AWREADY(s00_axi_awready),
++		.S_AXI_WDATA(s00_axi_wdata),
++		.S_AXI_WSTRB(s00_axi_wstrb),
++		.S_AXI_WVALID(s00_axi_wvalid),
++		.S_AXI_WREADY(s00_axi_wready),
++		.S_AXI_BRESP(s00_axi_bresp),
++		.S_AXI_BVALID(s00_axi_bvalid),
++		.S_AXI_BREADY(s00_axi_bready),
++		.S_AXI_ARADDR(s00_axi_araddr),
++		.S_AXI_ARPROT(s00_axi_arprot),
++		.S_AXI_ARVALID(s00_axi_arvalid),
++		.S_AXI_ARREADY(s00_axi_arready),
++		.S_AXI_RDATA(s00_axi_rdata),
++		.S_AXI_RRESP(s00_axi_rresp),
++		.S_AXI_RVALID(s00_axi_rvalid),
++		.S_AXI_RREADY(s00_axi_rready)
++	);
++
++	// Add user logic here
++	
++
++	assign REF_10M_LOCKED = ref_ext_pll_locked & ref_is_10M;
++	assign PPS_LOCKED = ref_ext_pll_locked & ref_is_pps;
++	assign ref_sync = (dac_ref_sel==2'b00) ? CLKIN_10MHz :
++					  (dac_ref_sel==2'b01) ? PPS_IN :
++					  (dac_ref_sel==2'b10) ? PPS_GPS: 1'b0;
++	assign PPS_LED = PPS_GPS;
++
++	PLLE2_ADV #(.BANDWIDTH("OPTIMIZED"), .COMPENSATION("INTERNAL"),
++		.DIVCLK_DIVIDE(1),
++		.CLKFBOUT_MULT(30),
++		.CLKOUT0_DIVIDE(6),
++		.CLKOUT1_DIVIDE(30),
++		.CLKIN1_PERIOD(25.0)
++	)
++	clkgen (
++		.PWRDWN(1'b0), .RST(1'b0),
++		.CLKIN1(CLK_40MHz_FPGA),
++		.CLKOUT0(clk_200M),
++		.CLKOUT1(clk_40M),
++		.LOCKED(plllck)
++	);
++
++	b205_ref_pll#(
++		.DEVICE(DEVICE )
++	)u_b205_ref_pll(
++		.reset      ( ~plllck    ),
++		.clk        ( clk_200M   ),
++		.refclk     ( clk_40M    ),
++		.ref_x        ( ref_sync        ),
++		.locked     ( ref_ext_pll_locked     ),
++		.ref_is_10M ( ref_is_10M ),
++		.ref_is_pps ( ref_is_pps ),
++		.dac_mode   ( dac_mode   ),
++		.dyn_dac    ( dyn_dac_value    ),
++		.dac_dft    ( 16'd42580	),
++		.dac_user_set_value(dac_user_set_value),
++		.sclk       ( CLK_40M_DAC_SCLK       ),
++		.mosi       ( CLK_40M_DAC_DIN       ),
++		.sync_n     ( CLK_40M_DAC_nSYNC     )
++	);
++
++
++/* 	wire [127:0] probe0;
++	assign probe0={
++		dac_ref_sel,
++		dac_user_set_value,
++		plllck,
++		ref_sync,
++		ref_ext_pll_locked,
++		ref_is_10M,
++		ref_is_pps,
++		dac_mode,
++		dyn_dac_value
++	};
++	ila_0 your_instance_name (
++		.clk(s00_axi_aclk), // input wire clk
++
++
++		.probe0(probe0) // input wire [127:0] probe0
++	);
++ */
++	// User logic ends
++
++	endmodule
+diff --git a/library/axi_vcxo_ctrl/axi_vcxo_ctrl_v1_0_S00_AXI.v b/library/axi_vcxo_ctrl/axi_vcxo_ctrl_v1_0_S00_AXI.v
+new file mode 100644
+index 0000000..22ebf7e
+--- /dev/null
++++ b/library/axi_vcxo_ctrl/axi_vcxo_ctrl_v1_0_S00_AXI.v
+@@ -0,0 +1,458 @@
++
++`timescale 1 ns / 1 ps
++
++	module axi_vcxo_ctrl_v1_0_S00_AXI #
++	(
++		// Users to add parameters here
++
++		// User parameters ends
++		// Do not modify the parameters beyond this line
++
++		// Width of S_AXI data bus
++		parameter integer C_S_AXI_DATA_WIDTH	= 32,
++		// Width of S_AXI address bus
++		parameter integer C_S_AXI_ADDR_WIDTH	= 5
++	)
++	(
++		// Users to add ports here
++		output 	wire  	[0:0]	dac_mode 			,
++		output 	wire 	[15:0]	dac_user_set_value	,
++		input 	wire 	[15:0]	dac_dyn_value 		,
++		output 	wire  	[1:0]	dac_ref_sel 		,
++		input 	wire 			dac_locked 			,
++
++		// User ports ends
++		// Do not modify the ports beyond this line
++
++		// Global Clock Signal
++		input wire  S_AXI_ACLK,
++		// Global Reset Signal. This Signal is Active LOW
++		input wire  S_AXI_ARESETN,
++		// Write address (issued by master, acceped by Slave)
++		input wire [C_S_AXI_ADDR_WIDTH-1 : 0] S_AXI_AWADDR,
++		// Write channel Protection type. This signal indicates the
++    		// privilege and security level of the transaction, and whether
++    		// the transaction is a data access or an instruction access.
++		input wire [2 : 0] S_AXI_AWPROT,
++		// Write address valid. This signal indicates that the master signaling
++    		// valid write address and control information.
++		input wire  S_AXI_AWVALID,
++		// Write address ready. This signal indicates that the slave is ready
++    		// to accept an address and associated control signals.
++		output wire  S_AXI_AWREADY,
++		// Write data (issued by master, acceped by Slave) 
++		input wire [C_S_AXI_DATA_WIDTH-1 : 0] S_AXI_WDATA,
++		// Write strobes. This signal indicates which byte lanes hold
++    		// valid data. There is one write strobe bit for each eight
++    		// bits of the write data bus.    
++		input wire [(C_S_AXI_DATA_WIDTH/8)-1 : 0] S_AXI_WSTRB,
++		// Write valid. This signal indicates that valid write
++    		// data and strobes are available.
++		input wire  S_AXI_WVALID,
++		// Write ready. This signal indicates that the slave
++    		// can accept the write data.
++		output wire  S_AXI_WREADY,
++		// Write response. This signal indicates the status
++    		// of the write transaction.
++		output wire [1 : 0] S_AXI_BRESP,
++		// Write response valid. This signal indicates that the channel
++    		// is signaling a valid write response.
++		output wire  S_AXI_BVALID,
++		// Response ready. This signal indicates that the master
++    		// can accept a write response.
++		input wire  S_AXI_BREADY,
++		// Read address (issued by master, acceped by Slave)
++		input wire [C_S_AXI_ADDR_WIDTH-1 : 0] S_AXI_ARADDR,
++		// Protection type. This signal indicates the privilege
++    		// and security level of the transaction, and whether the
++    		// transaction is a data access or an instruction access.
++		input wire [2 : 0] S_AXI_ARPROT,
++		// Read address valid. This signal indicates that the channel
++    		// is signaling valid read address and control information.
++		input wire  S_AXI_ARVALID,
++		// Read address ready. This signal indicates that the slave is
++    		// ready to accept an address and associated control signals.
++		output wire  S_AXI_ARREADY,
++		// Read data (issued by slave)
++		output wire [C_S_AXI_DATA_WIDTH-1 : 0] S_AXI_RDATA,
++		// Read response. This signal indicates the status of the
++    		// read transfer.
++		output wire [1 : 0] S_AXI_RRESP,
++		// Read valid. This signal indicates that the channel is
++    		// signaling the required read data.
++		output wire  S_AXI_RVALID,
++		// Read ready. This signal indicates that the master can
++    		// accept the read data and response information.
++		input wire  S_AXI_RREADY
++	);
++
++	// AXI4LITE signals
++	reg [C_S_AXI_ADDR_WIDTH-1 : 0] 	axi_awaddr;
++	reg  	axi_awready;
++	reg  	axi_wready;
++	reg [1 : 0] 	axi_bresp;
++	reg  	axi_bvalid;
++	reg [C_S_AXI_ADDR_WIDTH-1 : 0] 	axi_araddr;
++	reg  	axi_arready;
++	reg [C_S_AXI_DATA_WIDTH-1 : 0] 	axi_rdata;
++	reg [1 : 0] 	axi_rresp;
++	reg  	axi_rvalid;
++
++	// Example-specific design signals
++	// local parameter for addressing 32 bit / 64 bit C_S_AXI_DATA_WIDTH
++	// ADDR_LSB is used for addressing 32/64 bit registers/memories
++	// ADDR_LSB = 2 for 32 bits (n downto 2)
++	// ADDR_LSB = 3 for 64 bits (n downto 3)
++	localparam integer ADDR_LSB = (C_S_AXI_DATA_WIDTH/32) + 1;
++	localparam integer OPT_MEM_ADDR_BITS = 2;
++	//----------------------------------------------
++	//-- Signals for user logic register space example
++	//------------------------------------------------
++	//-- Number of Slave Registers 8
++	reg [C_S_AXI_DATA_WIDTH-1:0]	slv_reg0;
++	reg [C_S_AXI_DATA_WIDTH-1:0]	slv_reg1;
++	reg [C_S_AXI_DATA_WIDTH-1:0]	slv_reg2;
++	reg [C_S_AXI_DATA_WIDTH-1:0]	slv_reg3;
++	reg [C_S_AXI_DATA_WIDTH-1:0]	slv_reg4;
++	reg [C_S_AXI_DATA_WIDTH-1:0]	slv_reg5;
++	reg [C_S_AXI_DATA_WIDTH-1:0]	slv_reg6;
++	reg [C_S_AXI_DATA_WIDTH-1:0]	slv_reg7;
++	wire	 slv_reg_rden;
++	wire	 slv_reg_wren;
++	reg [C_S_AXI_DATA_WIDTH-1:0]	 reg_data_out;
++	integer	 byte_index;
++	reg	 aw_en;
++
++	// I/O Connections assignments
++
++	assign S_AXI_AWREADY	= axi_awready;
++	assign S_AXI_WREADY	= axi_wready;
++	assign S_AXI_BRESP	= axi_bresp;
++	assign S_AXI_BVALID	= axi_bvalid;
++	assign S_AXI_ARREADY	= axi_arready;
++	assign S_AXI_RDATA	= axi_rdata;
++	assign S_AXI_RRESP	= axi_rresp;
++	assign S_AXI_RVALID	= axi_rvalid;
++	// Implement axi_awready generation
++	// axi_awready is asserted for one S_AXI_ACLK clock cycle when both
++	// S_AXI_AWVALID and S_AXI_WVALID are asserted. axi_awready is
++	// de-asserted when reset is low.
++
++	always @( posedge S_AXI_ACLK )
++	begin
++	  if ( S_AXI_ARESETN == 1'b0 )
++	    begin
++	      axi_awready <= 1'b0;
++	      aw_en <= 1'b1;
++	    end 
++	  else
++	    begin    
++	      if (~axi_awready && S_AXI_AWVALID && S_AXI_WVALID && aw_en)
++	        begin
++	          // slave is ready to accept write address when 
++	          // there is a valid write address and write data
++	          // on the write address and data bus. This design 
++	          // expects no outstanding transactions. 
++	          axi_awready <= 1'b1;
++	          aw_en <= 1'b0;
++	        end
++	        else if (S_AXI_BREADY && axi_bvalid)
++	            begin
++	              aw_en <= 1'b1;
++	              axi_awready <= 1'b0;
++	            end
++	      else           
++	        begin
++	          axi_awready <= 1'b0;
++	        end
++	    end 
++	end       
++
++	// Implement axi_awaddr latching
++	// This process is used to latch the address when both 
++	// S_AXI_AWVALID and S_AXI_WVALID are valid. 
++
++	always @( posedge S_AXI_ACLK )
++	begin
++	  if ( S_AXI_ARESETN == 1'b0 )
++	    begin
++	      axi_awaddr <= 0;
++	    end 
++	  else
++	    begin    
++	      if (~axi_awready && S_AXI_AWVALID && S_AXI_WVALID && aw_en)
++	        begin
++	          // Write Address latching 
++	          axi_awaddr <= S_AXI_AWADDR;
++	        end
++	    end 
++	end       
++
++	// Implement axi_wready generation
++	// axi_wready is asserted for one S_AXI_ACLK clock cycle when both
++	// S_AXI_AWVALID and S_AXI_WVALID are asserted. axi_wready is 
++	// de-asserted when reset is low. 
++
++	always @( posedge S_AXI_ACLK )
++	begin
++	  if ( S_AXI_ARESETN == 1'b0 )
++	    begin
++	      axi_wready <= 1'b0;
++	    end 
++	  else
++	    begin    
++	      if (~axi_wready && S_AXI_WVALID && S_AXI_AWVALID && aw_en )
++	        begin
++	          // slave is ready to accept write data when 
++	          // there is a valid write address and write data
++	          // on the write address and data bus. This design 
++	          // expects no outstanding transactions. 
++	          axi_wready <= 1'b1;
++	        end
++	      else
++	        begin
++	          axi_wready <= 1'b0;
++	        end
++	    end 
++	end       
++
++	// Implement memory mapped register select and write logic generation
++	// The write data is accepted and written to memory mapped registers when
++	// axi_awready, S_AXI_WVALID, axi_wready and S_AXI_WVALID are asserted. Write strobes are used to
++	// select byte enables of slave registers while writing.
++	// These registers are cleared when reset (active low) is applied.
++	// Slave register write enable is asserted when valid address and data are available
++	// and the slave is ready to accept the write address and write data.
++	assign slv_reg_wren = axi_wready && S_AXI_WVALID && axi_awready && S_AXI_AWVALID;
++
++	always @( posedge S_AXI_ACLK )
++	begin
++	  if ( S_AXI_ARESETN == 1'b0 )
++	    begin
++	      slv_reg0 <= 0;
++	      slv_reg1 <= 0;
++	      slv_reg2 <= 0;
++	      slv_reg3 <= 0;
++	      slv_reg4 <= 0;
++	      slv_reg5 <= 0;
++	      slv_reg6 <= 0;
++	      slv_reg7 <= 0;
++	    end 
++	  else begin
++	    if (slv_reg_wren)
++	      begin
++	        case ( axi_awaddr[ADDR_LSB+OPT_MEM_ADDR_BITS:ADDR_LSB] )
++	          3'h0:
++	            for ( byte_index = 0; byte_index <= (C_S_AXI_DATA_WIDTH/8)-1; byte_index = byte_index+1 )
++	              if ( S_AXI_WSTRB[byte_index] == 1 ) begin
++	                // Respective byte enables are asserted as per write strobes 
++	                // Slave register 0
++	                slv_reg0[(byte_index*8) +: 8] <= S_AXI_WDATA[(byte_index*8) +: 8];
++	              end  
++	          3'h1:
++	            for ( byte_index = 0; byte_index <= (C_S_AXI_DATA_WIDTH/8)-1; byte_index = byte_index+1 )
++	              if ( S_AXI_WSTRB[byte_index] == 1 ) begin
++	                // Respective byte enables are asserted as per write strobes 
++	                // Slave register 1
++	                slv_reg1[(byte_index*8) +: 8] <= S_AXI_WDATA[(byte_index*8) +: 8];
++	              end  
++	          3'h2:
++	            for ( byte_index = 0; byte_index <= (C_S_AXI_DATA_WIDTH/8)-1; byte_index = byte_index+1 )
++	              if ( S_AXI_WSTRB[byte_index] == 1 ) begin
++	                // Respective byte enables are asserted as per write strobes 
++	                // Slave register 2
++	                slv_reg2[(byte_index*8) +: 8] <= S_AXI_WDATA[(byte_index*8) +: 8];
++	              end  
++	          3'h3:
++	            for ( byte_index = 0; byte_index <= (C_S_AXI_DATA_WIDTH/8)-1; byte_index = byte_index+1 )
++	              if ( S_AXI_WSTRB[byte_index] == 1 ) begin
++	                // Respective byte enables are asserted as per write strobes 
++	                // Slave register 3
++	                slv_reg3[(byte_index*8) +: 8] <= S_AXI_WDATA[(byte_index*8) +: 8];
++	              end  
++	          3'h4:
++	            for ( byte_index = 0; byte_index <= (C_S_AXI_DATA_WIDTH/8)-1; byte_index = byte_index+1 )
++	              if ( S_AXI_WSTRB[byte_index] == 1 ) begin
++	                // Respective byte enables are asserted as per write strobes 
++	                // Slave register 4
++	                slv_reg4[(byte_index*8) +: 8] <= S_AXI_WDATA[(byte_index*8) +: 8];
++	              end  
++	          3'h5:
++	            for ( byte_index = 0; byte_index <= (C_S_AXI_DATA_WIDTH/8)-1; byte_index = byte_index+1 )
++	              if ( S_AXI_WSTRB[byte_index] == 1 ) begin
++	                // Respective byte enables are asserted as per write strobes 
++	                // Slave register 5
++	                slv_reg5[(byte_index*8) +: 8] <= S_AXI_WDATA[(byte_index*8) +: 8];
++	              end  
++	          3'h6:
++	            for ( byte_index = 0; byte_index <= (C_S_AXI_DATA_WIDTH/8)-1; byte_index = byte_index+1 )
++	              if ( S_AXI_WSTRB[byte_index] == 1 ) begin
++	                // Respective byte enables are asserted as per write strobes 
++	                // Slave register 6
++	                slv_reg6[(byte_index*8) +: 8] <= S_AXI_WDATA[(byte_index*8) +: 8];
++	              end  
++	          3'h7:
++	            for ( byte_index = 0; byte_index <= (C_S_AXI_DATA_WIDTH/8)-1; byte_index = byte_index+1 )
++	              if ( S_AXI_WSTRB[byte_index] == 1 ) begin
++	                // Respective byte enables are asserted as per write strobes 
++	                // Slave register 7
++	                slv_reg7[(byte_index*8) +: 8] <= S_AXI_WDATA[(byte_index*8) +: 8];
++	              end  
++	          default : begin
++	                      slv_reg0 <= slv_reg0;
++	                      slv_reg1 <= slv_reg1;
++	                      slv_reg2 <= slv_reg2;
++	                      slv_reg3 <= slv_reg3;
++	                      slv_reg4 <= slv_reg4;
++	                      slv_reg5 <= slv_reg5;
++	                      slv_reg6 <= slv_reg6;
++	                      slv_reg7 <= slv_reg7;
++	                    end
++	        endcase
++	      end
++	  end
++	end    
++
++	// Implement write response logic generation
++	// The write response and response valid signals are asserted by the slave 
++	// when axi_wready, S_AXI_WVALID, axi_wready and S_AXI_WVALID are asserted.  
++	// This marks the acceptance of address and indicates the status of 
++	// write transaction.
++
++	always @( posedge S_AXI_ACLK )
++	begin
++	  if ( S_AXI_ARESETN == 1'b0 )
++	    begin
++	      axi_bvalid  <= 0;
++	      axi_bresp   <= 2'b0;
++	    end 
++	  else
++	    begin    
++	      if (axi_awready && S_AXI_AWVALID && ~axi_bvalid && axi_wready && S_AXI_WVALID)
++	        begin
++	          // indicates a valid write response is available
++	          axi_bvalid <= 1'b1;
++	          axi_bresp  <= 2'b0; // 'OKAY' response 
++	        end                   // work error responses in future
++	      else
++	        begin
++	          if (S_AXI_BREADY && axi_bvalid) 
++	            //check if bready is asserted while bvalid is high) 
++	            //(there is a possibility that bready is always asserted high)   
++	            begin
++	              axi_bvalid <= 1'b0; 
++	            end  
++	        end
++	    end
++	end   
++
++	// Implement axi_arready generation
++	// axi_arready is asserted for one S_AXI_ACLK clock cycle when
++	// S_AXI_ARVALID is asserted. axi_awready is 
++	// de-asserted when reset (active low) is asserted. 
++	// The read address is also latched when S_AXI_ARVALID is 
++	// asserted. axi_araddr is reset to zero on reset assertion.
++
++	always @( posedge S_AXI_ACLK )
++	begin
++	  if ( S_AXI_ARESETN == 1'b0 )
++	    begin
++	      axi_arready <= 1'b0;
++	      axi_araddr  <= 32'b0;
++	    end 
++	  else
++	    begin    
++	      if (~axi_arready && S_AXI_ARVALID)
++	        begin
++	          // indicates that the slave has acceped the valid read address
++	          axi_arready <= 1'b1;
++	          // Read address latching
++	          axi_araddr  <= S_AXI_ARADDR;
++	        end
++	      else
++	        begin
++	          axi_arready <= 1'b0;
++	        end
++	    end 
++	end       
++
++	// Implement axi_arvalid generation
++	// axi_rvalid is asserted for one S_AXI_ACLK clock cycle when both 
++	// S_AXI_ARVALID and axi_arready are asserted. The slave registers 
++	// data are available on the axi_rdata bus at this instance. The 
++	// assertion of axi_rvalid marks the validity of read data on the 
++	// bus and axi_rresp indicates the status of read transaction.axi_rvalid 
++	// is deasserted on reset (active low). axi_rresp and axi_rdata are 
++	// cleared to zero on reset (active low).  
++	always @( posedge S_AXI_ACLK )
++	begin
++	  if ( S_AXI_ARESETN == 1'b0 )
++	    begin
++	      axi_rvalid <= 0;
++	      axi_rresp  <= 0;
++	    end 
++	  else
++	    begin    
++	      if (axi_arready && S_AXI_ARVALID && ~axi_rvalid)
++	        begin
++	          // Valid read data is available at the read data bus
++	          axi_rvalid <= 1'b1;
++	          axi_rresp  <= 2'b0; // 'OKAY' response
++	        end   
++	      else if (axi_rvalid && S_AXI_RREADY)
++	        begin
++	          // Read data is accepted by the master
++	          axi_rvalid <= 1'b0;
++	        end                
++	    end
++	end    
++
++	// Implement memory mapped register select and read logic generation
++	// Slave register read enable is asserted when valid address is available
++	// and the slave is ready to accept the read address.
++	assign slv_reg_rden = axi_arready & S_AXI_ARVALID & ~axi_rvalid;
++	always @(*)
++	begin
++	      // Address decoding for reading registers
++	      case ( axi_araddr[ADDR_LSB+OPT_MEM_ADDR_BITS:ADDR_LSB] )
++	        3'h0   : reg_data_out <= slv_reg0;
++	        3'h1   : reg_data_out <= slv_reg1;
++	        3'h2   : reg_data_out <= dac_dyn_value;
++	        3'h3   : reg_data_out <= slv_reg3;
++	        3'h4   : reg_data_out <= dac_locked;
++	        3'h5   : reg_data_out <= slv_reg5;
++	        3'h6   : reg_data_out <= slv_reg6;
++	        3'h7   : reg_data_out <= slv_reg7;
++	        default : reg_data_out <= 0;
++	      endcase
++	end
++
++	// Output register or memory read data
++	always @( posedge S_AXI_ACLK )
++	begin
++	  if ( S_AXI_ARESETN == 1'b0 )
++	    begin
++	      axi_rdata  <= 0;
++	    end 
++	  else
++	    begin    
++	      // When there is a valid read address (S_AXI_ARVALID) with 
++	      // acceptance of read address by the slave (axi_arready), 
++	      // output the read dada 
++	      if (slv_reg_rden)
++	        begin
++	          axi_rdata <= reg_data_out;     // register read data
++	        end   
++	    end
++	end    
++
++	// Add user logic here
++	assign dac_mode = slv_reg0[0];
++	assign dac_user_set_value = slv_reg1[15:0];
++	assign dac_ref_sel = slv_reg3[1:0];
++	
++	
++
++	// User logic ends
++
++	endmodule
+diff --git a/library/axi_vcxo_ctrl/b205_ref_pll.v b/library/axi_vcxo_ctrl/b205_ref_pll.v
+new file mode 100644
+index 0000000..2ce3f46
+--- /dev/null
++++ b/library/axi_vcxo_ctrl/b205_ref_pll.v
+@@ -0,0 +1,381 @@
++//
++// Copyright 2015 Ettus Research, a National Instruments Company
++//
++// SPDX-License-Identifier: LGPL-3.0-or-later
++//
++
++module b205_ref_pll#(parameter DEVICE="LTC2630")(
++    input reset,
++    input clk,      // 200 MHz sample clock
++    input refclk,   // 40 MHz reference clock
++    input ref_x,      // PPS or 10 MHz external reference
++    output reg locked,
++    output reg ref_is_10M,
++    output reg ref_is_pps,
++    input           dac_mode,
++    input  [15:0]   dac_dft,
++    input  [15:0]   dac_user_set_value,
++    output [15:0]   dyn_dac,
++
++    // SPI lines to AD5662
++    output sclk,
++    output mosi,
++    output sync_n
++    );
++
++    // Base parameters
++    localparam SAMPLE_CLOCK_FREQ=200_000_000;
++    localparam REF_FREQ_PPS=1;
++    localparam REF_FREQ_10MHZ=10_000_000;
++    localparam REF_CLK_FREQ=40_000_000;
++    localparam PFD_FREQ_PPS=1;
++    localparam PFD_FREQ_10MHZ=10;
++
++    // Lock detection parameters
++    localparam LOCK_TOLERANCE_PPM=1;
++    localparam LOCK_MARGIN_PPS=(SAMPLE_CLOCK_FREQ/PFD_FREQ_PPS)*LOCK_TOLERANCE_PPM/1_000_000;
++    localparam LOCK_MARGIN_10MHZ=(SAMPLE_CLOCK_FREQ/PFD_FREQ_10MHZ)*LOCK_TOLERANCE_PPM/1_000_000;
++
++    // Reference frequency detection parameters
++    // References are only valid if they are +/-5ppm because that is the range of the VCTXCO
++    localparam REF_PERIOD_PPS=SAMPLE_CLOCK_FREQ/REF_FREQ_PPS; // 200_000_000
++    localparam REF_PERIOD_10MHZ=SAMPLE_CLOCK_FREQ/REF_FREQ_10MHZ;
++    localparam REF_PERIOD_PPS_MIN=REF_PERIOD_PPS-((REF_PERIOD_PPS/1_000_000)*200)-1; // 200_000_000-1000
++    localparam REF_PERIOD_PPS_MAX=REF_PERIOD_PPS+((REF_PERIOD_PPS/1_000_000)*200)+1; // 200_000_000+1000
++    localparam REF_PERIOD_10MHZ_MIN=REF_PERIOD_10MHZ-(REF_PERIOD_10MHZ*5/1_000_000)-1;
++    localparam REF_PERIOD_10MHZ_MAX=REF_PERIOD_10MHZ+(REF_PERIOD_10MHZ*5/1_000_000)+1;
++
++    // R divider parameters
++    localparam RDIV_PPS=REF_FREQ_PPS/PFD_FREQ_PPS;
++    localparam RDIV_10MHZ=REF_FREQ_10MHZ/PFD_FREQ_10MHZ;
++
++    // N divider parameters (refclk is divided by 2)
++    localparam NDIV_PPS=REF_CLK_FREQ/2/PFD_FREQ_PPS;
++    localparam NDIV_10MHZ=REF_CLK_FREQ/2/PFD_FREQ_10MHZ;
++
++    // PFD parameters
++    localparam PFD_PERIOD_PPS=SAMPLE_CLOCK_FREQ/PFD_FREQ_PPS;
++    localparam PFD_PERIOD_10MHZ=SAMPLE_CLOCK_FREQ/PFD_FREQ_10MHZ;
++
++
++    // Initial divide by 2 for 40 MHz clock
++    // (since refclk cannot be sampled directly)
++    reg refclk_div;
++    always @(posedge refclk) begin
++        refclk_div <= ~refclk_div;
++    end
++
++    // flop signals into sample clock domain together
++    reg [3:0] refsmp;
++    reg [3:0] refclksmp;
++    always @(posedge clk) begin
++        refsmp <= {refsmp[2:0],ref_x};
++        refclksmp <= {refclksmp[2:0],refclk_div};
++    end
++
++    // rising edge detection
++    wire ref_rising = (refsmp[3:2] == 2'b01);
++    wire refclk_rising = (refclksmp[3:2] == 2'b01);
++
++    // reference frequency detection
++    reg [31:0] refcnt;
++    reg ref_detected;
++
++    wire valid_ref = ref_is_10M | ref_is_pps;
++    always @(posedge clk) begin
++        if (reset) begin
++            ref_is_10M <= 1'b0;
++            ref_is_pps <= 1'b0;
++        end
++        else if (ref_rising) begin
++            ref_is_10M <= ((refcnt >= REF_PERIOD_10MHZ_MIN) && (refcnt <= REF_PERIOD_10MHZ_MAX));
++            ref_is_pps <= ((refcnt >= REF_PERIOD_PPS_MIN) && (refcnt <= REF_PERIOD_PPS_MAX));
++        end
++        else if ((ref_is_10M && (refcnt > REF_PERIOD_10MHZ_MAX)) || (refcnt > REF_PERIOD_PPS_MAX)) begin
++            // consider the reference lost
++            ref_is_10M <= 1'b0;
++            ref_is_pps <= 1'b0;
++        end
++    end
++
++    always @(posedge clk ) begin
++        if (reset==1'b1) begin
++            ref_detected <= 1'b0;
++        end else if (ref_rising) begin
++            ref_detected <= 1'b1;
++        end else if(ref_detected == 1'b1 ) begin
++            if ((ref_is_10M && (refcnt > REF_PERIOD_10MHZ_MAX)) || (refcnt > REF_PERIOD_PPS_MAX)) begin
++                // consider the reference lost
++                ref_detected <= 1'b0;
++            end
++        end
++    end
++
++    always @(posedge clk ) begin
++        if (reset==1'b1) begin
++            refcnt <= 'd0;
++        end else if (ref_rising) begin
++            refcnt <= 'd1;
++        end else if(ref_detected == 1'b1 ) begin
++            if ((ref_is_10M && (refcnt > REF_PERIOD_10MHZ_MAX)) || (refcnt > REF_PERIOD_PPS_MAX)) begin
++                // consider the reference lost
++                refcnt <= 'd0;
++            end else begin
++                refcnt <= refcnt + 1'b1;
++            end
++        end
++    end
++
++    // R divider
++    wire [23:0] rdiv = ref_is_10M ? RDIV_10MHZ : RDIV_PPS;
++    reg [23:0] rcnt;
++    wire [23:0] next_rcnt = ~valid_ref ? 24'd0 : (rcnt == rdiv) ? 24'd1 : rcnt + 1'b1;
++    reg r_rising;
++    always @(posedge clk) begin
++        if (ref_rising)
++            rcnt <= next_rcnt;
++        r_rising <= (ref_rising && ((ref_is_10M && (rcnt == rdiv)) || ref_is_pps));
++    end
++
++    // N divider
++    // Enable on rising edge of R after valid_ref
++    // is asserted so R and N signals start aligned.
++    // Disable if reference lost.
++    wire [25:0] ndiv = ref_is_10M ? NDIV_10MHZ : NDIV_PPS;
++    reg [25:0] ncnt;
++    wire [25:0] next_ncnt = ~valid_ref ? 26'd0 : ncnt == ndiv ? 26'd1 : ncnt + 1'b1;
++    reg n_rising;
++    always @(posedge clk) begin
++		if (refclk_rising)
++			ncnt <= next_ncnt;
++		n_rising <= (refclk_rising && (ncnt == ndiv));
++    end
++
++    // Frequency Counter
++    wire signed [28:0] period = ref_is_10M ? PFD_PERIOD_10MHZ : PFD_PERIOD_PPS;
++    reg signed [28:0] r_period_cnt;
++    reg signed [28:0] freq_err;
++    always @(posedge clk) begin
++        if (reset | ~valid_ref) begin
++            r_period_cnt <= 28'd0;
++            freq_err <= 29'sd0;
++        end
++        else if (r_rising) begin
++            r_period_cnt <= 28'd1;
++            freq_err <= period - r_period_cnt;
++        end
++        else
++            r_period_cnt <= r_period_cnt + 28'd1;
++    end
++
++    // Phase Counter
++    reg signed [28:0] lead_cnt;
++    reg lead_cnt_ena;
++    reg signed [28:0] lead;
++    always @(posedge clk) begin
++        // Count how much N leads R
++        // The count is negative because it measures
++        // how much the VCTCXO must be slowed down.
++        if (~valid_ref | n_rising) begin
++            lead_cnt <= 29'sd0;
++            lead_cnt_ena <= 1'b1;
++            if (r_rising)
++                lead <= 29'sd0;
++        end
++        else if (r_rising) begin
++            if (lead_cnt_ena)
++                lead <= lead_cnt - 29'sd1;
++            else begin
++                // R rising with no preceding N rising.
++                // N has changed from leading to lagging R,
++                // but we don't yet know by how much so
++                // assume 1.
++                lead <= 29'sd1;
++            end
++            lead_cnt_ena <= 1'b0;
++        end
++        else if (lead_cnt_ena)
++            lead_cnt <= lead_cnt - 29'sd1;
++    end
++
++    // PFD State Machine
++    localparam MEASURE=4'd0;
++    localparam CAPTURE=4'd1;
++    localparam CAPTURE_LAG=4'd2;
++    localparam CAPTURE_LEAD=4'd3;
++    localparam CALCULATE_ERROR=4'd4;
++    localparam CALCULATE_10M_GAIN=4'd5;
++    localparam CALCULATE_ADJUSTMENT=4'd6;
++    localparam CALCULATE_OUTPUT_VALUE=4'd7;
++    localparam APPLY_OUTPUT_VALUE=4'd8;
++    reg [3:0] state;
++    reg [15:0] daco = 32767;
++    wire signed [28:0] lock_margin = ref_is_10M ? LOCK_MARGIN_10MHZ : LOCK_MARGIN_PPS;
++    wire signed [28:0] lag = lead + period;
++    reg signed [28:0] phase_err;
++    reg signed [28:0] err;
++    reg signed [28:0] shift;
++    reg signed [28:0] adj;
++    wire signed [28:0] dacv = {13'd0, daco};
++    reg signed [28:0] sum;
++    reg [2:0] ld;
++    always @(posedge clk) begin
++        if (reset || ~valid_ref) begin
++            state <= MEASURE;
++            daco <= dac_dft;
++            err <= 29'sd0;
++            shift <= 29'sd0;
++            adj <= 29'sd0;
++            ld <= 3'd0;
++        end
++        else begin
++            case(state)
++                MEASURE: begin
++                    if (r_rising)
++                        state <= CAPTURE;
++                end
++                CAPTURE: begin
++                    if (lag < -lead)
++                        state <= CAPTURE_LAG;
++                    else
++                        state <= CAPTURE_LEAD;
++                end
++                CAPTURE_LAG: begin
++                    phase_err <= lag;
++                    ld <= {ld[1:0], (lag <= lock_margin)};
++                    state <= CALCULATE_ERROR;
++                end
++                CAPTURE_LEAD: begin
++                    phase_err <= lead;
++                    ld <= {ld[1:0], (-lead <= lock_margin)};
++                    state <= CALCULATE_ERROR;
++                end
++                CALCULATE_ERROR: begin
++                    err <= phase_err + freq_err;
++                    state <= ref_is_10M ? CALCULATE_10M_GAIN : CALCULATE_ADJUSTMENT;
++                end
++                CALCULATE_10M_GAIN: begin
++                    shift <= (err < -7 || err > 7) ? 7 : (err < 0 ? -err : err);
++                    state <= CALCULATE_ADJUSTMENT;
++                end
++                CALCULATE_ADJUSTMENT: begin
++                    // The VCTCXO is +/-5 ppm from 0.3V to 1.5V and the DAC is 16 bits,
++                    // which works out to 0.000228885 ppm per DAC unit.
++                    // The 200 MHz sampling clock means each unit of error is 0.005 ppm,
++                    // which works out to 21.845 DAC units to correct each unit of error.
++                    // Theory is nice, but the proportional and integral gains used here
++                    // were determined through manual tuning.
++                    if (ref_is_10M)
++                        adj <= (err <<< shift);
++                    else
++                        adj <= (err <<< 4) - err;
++                    state <= CALCULATE_OUTPUT_VALUE;
++                end
++                CALCULATE_OUTPUT_VALUE: begin
++                    sum <= dacv + adj;
++                    state <= APPLY_OUTPUT_VALUE;
++                end
++                APPLY_OUTPUT_VALUE: begin
++                    // Clip and apply
++                    if (sum < 29'sd0)
++                        daco <= 16'd0;
++                    else if (sum > 29'sd65535)
++                        daco <= 16'd65535;
++                    else
++                        daco <= sum[15:0];
++                    state <= MEASURE;
++                end
++            endcase
++        end
++    end
++
++    always @(posedge clk)
++        locked <= (ld == 3'b111);
++
++
++
++
++    // ad5660_spi dac
++    // (
++    //     .clk(clk),
++    //     .dat(daco),
++    //     .sclk(sclk),
++    //     .mosi(mosi),
++    //     .sync_n(sync_n)
++    // );
++
++
++    // ad5662_auto_spi dac
++    //     (
++    //       .clk(refclk),
++    //       .rst  ( reset),
++    //       .data(daco),
++    //       .sclk(sclk),
++    //       .mosi(mosi),
++    //       .sync_n(sync_n)
++    //     );
++
++    wire [15:0] dac_value;
++
++
++    assign  dac_value = dac_mode ? dac_user_set_value : daco;
++
++
++    generate
++        if (DEVICE=="AD5660") begin
++          ad5662_auto_spi dac
++          (
++            .clk(clk),
++            .dat(dac_value),
++            .sclk(sclk),
++            .mosi(mosi),
++            .sync_n(sync_n)
++          );
++        end  else if (DEVICE=="AD5640") begin
++          ad5640_spi u_ad5640_spi(
++              .clk  ( clk  ),
++              .rst  ( reset  ),
++              .data ( dac_value[15:2] ),
++              .sclk ( sclk ),
++              .mosi ( mosi ),
++              .sync_n  ( sync_n  )
++          ); 
++        end else begin
++          ltc2630_spi u_ltc2630_spi(
++              .clk  ( clk  ),
++              .rst  ( reset),
++              .data ( dac_value ),
++              .sclk ( sclk ),
++              .mosi ( mosi ),
++              .sync_n  ( sync_n  )
++          );
++        end
++    endgenerate
++  
++    assign dyn_dac = dac_value;
++
++
++    // wire [127:0] probe0;
++    // assign probe0={
++    //     ref_x,
++    //     refclk_div,
++    //     refsmp,
++    //     refclksmp,
++    //     refcnt,
++    //     ref_detected,
++    //     ref_is_10M,
++    //     ref_is_pps,
++    //     locked,
++    //     dac_mode,
++    //     dac_value,
++    //     ref_rising
++
++    // };
++    // ila_0 u_ila_0 (
++    //     .clk(clk), // input wire clk
++
++
++    //     .probe0(probe0) // input wire [127:0] probe0
++    // );
++    
++endmodule
+diff --git a/library/axi_vcxo_ctrl/ltc2630_spi.v b/library/axi_vcxo_ctrl/ltc2630_spi.v
+new file mode 100644
+index 0000000..43ee8fc
+--- /dev/null
++++ b/library/axi_vcxo_ctrl/ltc2630_spi.v
+@@ -0,0 +1,151 @@
++module ltc2630_spi  (
++    input   wire            clk,
++    input   wire            rst,
++    input   wire  [15:0]    data,
++    output  reg             sclk,
++    output  wire            mosi,
++    output  reg             sync_n
++);
++
++    //====================================================
++    //parameter define
++    //====================================================
++    localparam  IDLE        = 4'b0001;
++    localparam  SYNC_PRE    = 4'b0010;
++    localparam  DATA        = 4'b0100;
++    localparam  SYNC_END    = 4'b1000;
++
++    //====================================================
++    // internal signals and registers
++    //====================================================
++    reg     [3:0]   state;
++    reg     [3:0]   cnt_cycle   ;
++    reg     [5:0]   cnt_bit     ;
++    reg     [15:0]  last_data   ;
++    reg     [23:0]  data_shift  ;
++    wire            rising_edge ;
++    wire            falling_edge;
++
++
++    //----------------state------------------
++    always @(posedge clk ) begin
++        if (rst==1'b1) begin
++            state <= IDLE;
++        end
++        else  begin
++            case (state)
++                IDLE : begin
++                    // detect a new data input, the dac value needs to be updated
++                    if (last_data != data) begin
++                        state <= SYNC_PRE;
++                    end
++                end
++
++                SYNC_PRE : begin
++                    // The SYNC is low, start to update the value
++                    if (falling_edge) begin
++                        state <= DATA;
++                    end
++                end
++
++                DATA : begin
++                    if (cnt_bit == 'd23 && falling_edge) begin
++                        state <= SYNC_END;
++                    end
++                end
++
++                SYNC_END : begin
++                    if (rising_edge == 1'b1) begin
++                        state <= IDLE;
++                    end
++                end
++            endcase
++        end
++    end
++
++    //----------------cnt_cycle------------------
++    always @(posedge clk ) begin
++        if (rst==1'b1) begin
++            cnt_cycle <= 'd0;
++        end
++        else if (state == SYNC_PRE || state == DATA || state == SYNC_END) begin
++            cnt_cycle <= cnt_cycle + 1'b1;
++        end
++        else  begin
++            cnt_cycle <=  'd0;
++        end
++    end
++
++    assign rising_edge = cnt_cycle==4'b1000;
++    assign falling_edge = cnt_cycle==4'b1111;
++
++    //----------------data_shift------------------
++    always @(posedge clk ) begin
++        if (rst==1'b1) begin
++            data_shift <= 'd0;
++        end
++        else if (state == IDLE && (last_data != data)) begin
++            data_shift <= {4'b0011, 4'b0000, data};
++        end
++        else if (state == DATA && falling_edge) begin
++            data_shift <=  {data_shift[22:0], 1'b0};
++        end
++    end
++
++    //----------------cnt_bit------------------
++    always @(posedge clk ) begin
++        if (rst==1'b1) begin
++            cnt_bit <= 'd0;
++        end
++        else if (state == DATA ) begin
++            if (cnt_bit == 'd23 && falling_edge) begin
++                cnt_bit <= 'd0;
++            end
++            else if(falling_edge)begin
++                cnt_bit <= cnt_bit + 1'b1;
++            end
++        end
++        else  begin
++            cnt_bit <=  'd0;
++        end
++    end
++
++    //----------------last_data------------------
++    always @(posedge clk ) begin
++        if (rst==1'b1) begin
++            last_data <= 'd0;
++        end
++        else if (state == IDLE && (last_data != data)) begin
++            last_data <= data;
++        end
++    end
++
++    //-----------------sclk-----------------
++    always @(posedge clk ) begin
++        if (rst==1'b1) begin
++            sclk <= 1'b0;
++        end
++        else if (state==DATA && rising_edge == 1'b1) begin
++            sclk <= 1'b1;
++        end
++        else if (state==DATA && falling_edge == 1'b1) begin
++            sclk <=  1'b0;
++        end
++    end
++
++    assign mosi = data_shift[23];
++
++    //----------------sync_n------------------
++    always @(posedge clk ) begin
++        if (rst==1'b1) begin
++            sync_n <= 1'b1;
++        end
++        else if (state == SYNC_PRE && falling_edge == 1'b1) begin
++            sync_n <= 1'b0;
++        end
++        else if (state == SYNC_END && rising_edge == 1'b1) begin
++            sync_n <=  1'b1;
++        end
++    end
++    
++endmodule
+\ No newline at end of file
+diff --git a/projects/ant/Makefile b/projects/ant/Makefile
+new file mode 100644
+index 0000000..7b2a1a5
+--- /dev/null
++++ b/projects/ant/Makefile
+@@ -0,0 +1,25 @@
++####################################################################################
++## Copyright (c) 2018 - 2023 Analog Devices, Inc.
++### SPDX short identifier: BSD-1-Clause
++## ANTSDR E310 (ant): derived from projects/pluto.
++####################################################################################
++
++PROJECT_NAME := ant
++
++M_DEPS += ../common/xilinx/adi_fir_filter_constr.xdc
++M_DEPS += ../common/xilinx/adi_fir_filter_bd.tcl
++M_DEPS += ../../library/util_cdc/sync_bits.v
++M_DEPS += ../../library/common/util_pulse_gen.v
++M_DEPS += ../../library/common/ad_iobuf.v
++M_DEPS += ../../library/common/ad_bus_mux.v
++M_DEPS += ../../library/axi_tdd/scripts/axi_tdd.tcl
++M_DEPS += ../../library/axi_ad9361/axi_ad9361_delay.tcl
++
++LIB_DEPS += axi_ad9361
++LIB_DEPS += axi_dmac
++LIB_DEPS += axi_tdd
++LIB_DEPS += axi_vcxo_ctrl
++LIB_DEPS += util_pack/util_cpack2
++LIB_DEPS += util_pack/util_upack2
++
++include ../scripts/project-xilinx.mk
+diff --git a/projects/ant/README.md b/projects/ant/README.md
+new file mode 100644
+index 0000000..610be71
+--- /dev/null
++++ b/projects/ant/README.md
+@@ -0,0 +1,75 @@
++# ANTSDR E310 (ant) HDL Project
++
++MicroPhase ANTSDR E310 and compatible clones (e.g. Hamgeek E310):
++Zynq-7020 (`xc7z020clg400-2`) + AD9361, 1 GiB DDR3 (32-bit), Gigabit Ethernet
++on GEM0 (RGMII on MIO, Marvell 88E1512), QSPI flash, SD card, USB OTG (ULPI),
++console on UART1.
++
++The design is `projects/pluto` with the board changes below. It was ported
++from MicroPhase's ANTSDR firmware (plutosdr-fw v0.39, hdl_2023_r2) to this
++HDL release.
++
++## Building the project
++
++```
++cd projects/ant
++make
++```
++
++Output: `ant.sdk/system_top.xsa` (bitstream + PS7 init files for the FSBL).
++
++Corresponding device tree: `zynq-ant.dts` in the plutosdr-fw linux tree.
++
++## Differences from pluto
++
++| | pluto | ant |
++|---|---|---|
++| Device | xc7z010clg225-1 | xc7z020clg400-2 |
++| DDR | 16-bit, 512 MiB | 32-bit, MT41J256M16 x2, 1 GiB |
++| MIO bank 0 / 1 | 1.8 V / 1.8 V | 3.3 V / 1.8 V |
++| Ethernet | none | GEM0 RGMII on MIO 16..27, MDIO on MIO 52..53, PHY reset MIO 46 |
++| SD | none | SD0 on MIO 40..45 |
++| USB0 reset | MIO 52 | MIO 47 |
++| I2C0 | off | MIO 10..11 |
++| EMIO GPIO | 18 | 64 |
++| PS SPI1 | off | EMIO (not routed to pins) |
++| FCLK2 | off | 200 MHz (unused) |
++| axi_quad_spi, axi_iic (PL_GPIO header) | yes | no |
++| axi_vcxo_ctrl | no | 0x43c00000 |
++| DMA address range | 512 MiB | 1 GiB |
++
++Memory map (unchanged otherwise): axi_ad9361 0x79020000, RX DMA 0x7c400000
++(IRQ 57), TX DMA 0x7c420000 (IRQ 56), axi_tdd 0x7c440000, axi_vcxo_ctrl
++0x43c00000.
++
++EMIO GPIO (Linux number = 54 + bit): 0..13 AD9361 control/status as on
++pluto, 15/16 up_enable/up_txnrx, 32..39 RF switch controls
++(VCRX1_H, VCRX1_L, VCTX1_H, VCTX1_L, VCRX2_H, VCRX2_L, VCTX2_H, VCTX2_L).
++
++## TDD and DMA start synchronization
++
++The TDD and DMA wiring is the one of this release's pluto project:
++TDD channel 1 gates the RX DMA start and channel 2 the TX DMA start
++(`SYNC_TRANSFER_START` on both DMAs), default polarity `0b110`. The ANTSDR
++v0.39 bitstream used the older pluto arrangement (TX DMA without sync, TDD
++channel 2 ORed into the TX unpacker reset, polarity `0b010`). With the TDD
++core idle (the default, and the device tree has no axi-tdd node) both
++arrangements let the DMAs start immediately.
++
++## Clock constraint of CLK_40MHz_FPGA
++
++`CLK_40MHz_FPGA` (the 40 MHz VCXO) clocks a PLL inside `axi_vcxo_ctrl`
++(200 MHz loop clock, 40 MHz reference). The original project shipped no
++clock constraint for it, so that logic is not timed, and the build passes
++the timing check. This is kept. To have the logic timed, add to
++`system_constr.xdc`:
++
++```
++create_clock -name vcxo_clk -period 25 [get_ports CLK_40MHz_FPGA]
++set_clock_groups -asynchronous -group [get_clocks -include_generated_clocks vcxo_clk]
++```
++
++The AXI registers of the core cross into the 200 MHz domain without
++synchronizers, so these paths must stay asynchronous; any timing failure
++inside the 200 MHz domain then stops the build (ADI's flow treats timing
++violations as errors).
+diff --git a/projects/ant/system_bd.tcl b/projects/ant/system_bd.tcl
+new file mode 100644
+index 0000000..9aca38e
+--- /dev/null
++++ b/projects/ant/system_bd.tcl
+@@ -0,0 +1,390 @@
++###############################################################################
++## Copyright (C) 2014-2025 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E310 (ant) block design.
++#
++# Derived from projects/pluto. Board-specific changes:
++#  - Zynq-7020 (clg400), 32-bit DDR3 (1 GiB), GEM0 RGMII on MIO 16..27 with
++#    MDIO on MIO 52..53, SD0, UART1 console, I2C0, QSPI, USB0 (reset on MIO 47)
++#  - 64 EMIO GPIOs (bits 32..39 drive the RF front-end switches)
++#  - PS SPI1 routed to EMIO (unused by the top level, kept as in the original)
++#  - axi_vcxo_ctrl at 0x43c00000 (VCXO disciplining, Linux driver ad5660_mp)
++#  - no axi_quad_spi and no axi_iic (pluto's PL_GPIO header does not exist here)
++
++# create board design
++source $ad_hdl_dir/projects/common/xilinx/adi_fir_filter_bd.tcl
++source $ad_hdl_dir/library/axi_tdd/scripts/axi_tdd.tcl
++
++# default ports
++
++create_bd_intf_port -mode Master -vlnv xilinx.com:interface:ddrx_rtl:1.0 ddr
++create_bd_intf_port -mode Master -vlnv xilinx.com:display_processing_system7:fixedio_rtl:1.0 fixed_io
++
++create_bd_port -dir O spi0_csn_2_o
++create_bd_port -dir O spi0_csn_1_o
++create_bd_port -dir O spi0_csn_0_o
++create_bd_port -dir I spi0_csn_i
++create_bd_port -dir I spi0_clk_i
++create_bd_port -dir O spi0_clk_o
++create_bd_port -dir I spi0_sdo_i
++create_bd_port -dir O spi0_sdo_o
++create_bd_port -dir I spi0_sdi_i
++
++create_bd_port -dir I -from 63 -to 0 gpio_i
++create_bd_port -dir O -from 63 -to 0 gpio_o
++create_bd_port -dir O -from 63 -to 0 gpio_t
++
++create_bd_port -dir O txdata_o
++create_bd_port -dir I tdd_ext_sync
++
++# VCXO / reference clock ports
++
++create_bd_port -dir I CLK_40MHz_FPGA
++create_bd_port -dir I CLKIN_10MHz
++create_bd_port -dir I PPS_IN
++create_bd_port -dir I PPS_GPS
++create_bd_port -dir O CLK_40M_DAC_nSYNC
++create_bd_port -dir O CLK_40M_DAC_SCLK
++create_bd_port -dir O CLK_40M_DAC_DIN
++create_bd_port -dir O PPS_LED
++create_bd_port -dir O PPS_LOCKED
++create_bd_port -dir O REF_10M_LOCKED
++
++# instance: sys_ps7
++
++ad_ip_instance processing_system7 sys_ps7
++
++# ps7 settings
++# Same parameters, in the same order, as the original ANTSDR design (each
++# assignment is validated by the PS7 IP on its own, so the order matters).
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_PRESET_BANK0_VOLTAGE {LVCMOS 3.3V}
++ad_ip_parameter sys_ps7 CONFIG.PCW_PRESET_BANK1_VOLTAGE {LVCMOS 1.8V}
++ad_ip_parameter sys_ps7 CONFIG.PCW_PACKAGE_NAME clg400
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_MIO_GPIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_ENET0_IO {MIO 16 .. 27}
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_GRP_MDIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_GRP_MDIO_IO {MIO 52 .. 53}
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_RESET_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_RESET_IO {MIO 46}
++ad_ip_parameter sys_ps7 CONFIG.PCW_SD0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SDIO_PERIPHERAL_FREQMHZ 50
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART1_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART1_UART1_IO {MIO 12 .. 13}
++ad_ip_parameter sys_ps7 CONFIG.PCW_I2C0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_I2C0_I2C0_IO {MIO 10 .. 11}
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_RESET_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_RESET_IO {MIO 47}
++ad_ip_parameter sys_ps7 CONFIG.PCW_QSPI_PERIPHERAL_ENABLE 1
++
++# DDR3 MT41J256M16 RE-125 x2 (32-bit bus, 1 GiB)
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_PARTNO {MT41J256M16 RE-125}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BUS_WIDTH {32 Bit}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_USE_INTERNAL_VREF 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_WRITE_LEVEL 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_READ_GATE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_DATA_EYE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_DQS_TO_CLK_DELAY_0 0.048
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_DQS_TO_CLK_DELAY_1 0.050
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BOARD_DELAY0 0.241
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BOARD_DELAY1 0.240
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_TTC0_PERIPHERAL_ENABLE 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_CLK1_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_RST1_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_CLK2_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_RST2_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ 100.0
++ad_ip_parameter sys_ps7 CONFIG.PCW_FPGA1_PERIPHERAL_FREQMHZ 200.0
++ad_ip_parameter sys_ps7 CONFIG.PCW_FPGA2_PERIPHERAL_FREQMHZ 200.0
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_FABRIC_INTERRUPT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_IRQ_F2P_INTR 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_EMIO_GPIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_EMIO_GPIO_IO 64
++ad_ip_parameter sys_ps7 CONFIG.PCW_IRQ_F2P_MODE REVERSE
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI0_SPI0_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI1_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI1_SPI1_IO EMIO
++
++ad_ip_instance ilconcat sys_concat_intc
++ad_ip_parameter sys_concat_intc CONFIG.NUM_PORTS 16
++
++ad_ip_instance proc_sys_reset sys_rstgen
++ad_ip_parameter sys_rstgen CONFIG.C_EXT_RST_WIDTH 1
++
++# system reset/clock definitions
++
++ad_connect  sys_cpu_clk sys_ps7/FCLK_CLK0
++ad_connect  sys_200m_clk sys_ps7/FCLK_CLK1
++ad_connect  sys_cpu_reset sys_rstgen/peripheral_reset
++ad_connect  sys_cpu_resetn sys_rstgen/peripheral_aresetn
++ad_connect  sys_cpu_clk sys_rstgen/slowest_sync_clk
++ad_connect  sys_rstgen/ext_reset_in sys_ps7/FCLK_RESET0_N
++
++# interface connections
++
++ad_connect  ddr sys_ps7/DDR
++ad_connect  gpio_i sys_ps7/GPIO_I
++ad_connect  gpio_o sys_ps7/GPIO_O
++ad_connect  gpio_t sys_ps7/GPIO_T
++ad_connect  fixed_io sys_ps7/FIXED_IO
++
++# ps7 spi connections
++
++ad_connect  spi0_csn_2_o sys_ps7/SPI0_SS2_O
++ad_connect  spi0_csn_1_o sys_ps7/SPI0_SS1_O
++ad_connect  spi0_csn_0_o sys_ps7/SPI0_SS_O
++ad_connect  spi0_csn_i sys_ps7/SPI0_SS_I
++ad_connect  spi0_clk_i sys_ps7/SPI0_SCLK_I
++ad_connect  spi0_clk_o sys_ps7/SPI0_SCLK_O
++ad_connect  spi0_sdo_i sys_ps7/SPI0_MOSI_I
++ad_connect  spi0_sdo_o sys_ps7/SPI0_MOSI_O
++ad_connect  spi0_sdi_i sys_ps7/SPI0_MISO_I
++
++# interrupts
++
++ad_connect  sys_concat_intc/dout sys_ps7/IRQ_F2P
++ad_connect  sys_concat_intc/In15 GND
++ad_connect  sys_concat_intc/In14 GND
++ad_connect  sys_concat_intc/In13 GND
++ad_connect  sys_concat_intc/In12 GND
++ad_connect  sys_concat_intc/In11 GND
++ad_connect  sys_concat_intc/In10 GND
++ad_connect  sys_concat_intc/In9 GND
++ad_connect  sys_concat_intc/In8 GND
++ad_connect  sys_concat_intc/In7 GND
++ad_connect  sys_concat_intc/In6 GND
++ad_connect  sys_concat_intc/In5 GND
++ad_connect  sys_concat_intc/In4 GND
++ad_connect  sys_concat_intc/In3 GND
++ad_connect  sys_concat_intc/In2 GND
++ad_connect  sys_concat_intc/In1 GND
++ad_connect  sys_concat_intc/In0 GND
++
++# vcxo control
++
++ad_ip_instance axi_vcxo_ctrl axi_vcxo_ctrl
++
++ad_connect  CLK_40MHz_FPGA axi_vcxo_ctrl/CLK_40MHz_FPGA
++ad_connect  CLKIN_10MHz axi_vcxo_ctrl/CLKIN_10MHz
++ad_connect  PPS_IN axi_vcxo_ctrl/PPS_IN
++ad_connect  PPS_GPS axi_vcxo_ctrl/PPS_GPS
++ad_connect  CLK_40M_DAC_nSYNC axi_vcxo_ctrl/CLK_40M_DAC_nSYNC
++ad_connect  CLK_40M_DAC_SCLK axi_vcxo_ctrl/CLK_40M_DAC_SCLK
++ad_connect  CLK_40M_DAC_DIN axi_vcxo_ctrl/CLK_40M_DAC_DIN
++ad_connect  PPS_LED axi_vcxo_ctrl/PPS_LED
++ad_connect  PPS_LOCKED axi_vcxo_ctrl/PPS_LOCKED
++ad_connect  REF_10M_LOCKED axi_vcxo_ctrl/REF_10M_LOCKED
++
++# ad9361
++
++create_bd_port -dir I rx_clk_in
++create_bd_port -dir I rx_frame_in
++create_bd_port -dir I -from 11 -to 0 rx_data_in
++
++create_bd_port -dir O tx_clk_out
++create_bd_port -dir O tx_frame_out
++create_bd_port -dir O -from 11 -to 0 tx_data_out
++
++create_bd_port -dir O enable
++create_bd_port -dir O txnrx
++create_bd_port -dir I up_enable
++create_bd_port -dir I up_txnrx
++
++# ad9361 core(s)
++
++ad_ip_instance axi_ad9361 axi_ad9361
++ad_ip_parameter axi_ad9361 CONFIG.ID 0
++ad_ip_parameter axi_ad9361 CONFIG.CMOS_OR_LVDS_N 1
++ad_ip_parameter axi_ad9361 CONFIG.MODE_1R1T 0
++ad_ip_parameter axi_ad9361 CONFIG.ADC_INIT_DELAY 21
++
++ad_ip_instance axi_dmac axi_ad9361_dac_dma
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_TYPE_SRC 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_TYPE_DEST 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.CYCLIC 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.SYNC_TRANSFER_START 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.AXI_SLICE_SRC 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.AXI_SLICE_DEST 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_2D_TRANSFER 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_DATA_WIDTH_DEST 64
++
++ad_add_interpolation_filter "tx_fir_interpolator" 8 2 1 {61.44} {7.68} \
++                             "$ad_hdl_dir/library/util_fir_int/coefile_int.coe"
++ad_ip_instance ilslice interp_slice
++ad_ip_instance util_upack2 tx_upack
++
++ad_ip_instance axi_dmac axi_ad9361_adc_dma
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_TYPE_SRC 2
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_TYPE_DEST 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.CYCLIC 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.SYNC_TRANSFER_START 1
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.AXI_SLICE_SRC 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.AXI_SLICE_DEST 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_2D_TRANSFER 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_DATA_WIDTH_SRC 64
++
++ad_add_decimation_filter "rx_fir_decimator" 8 2 1 {61.44} {61.44} \
++                         "$ad_hdl_dir/library/util_fir_int/coefile_int.coe"
++ad_ip_instance ilslice decim_slice
++ad_ip_instance util_cpack2 cpack
++
++# connections
++
++ad_connect  rx_clk_in axi_ad9361/rx_clk_in
++ad_connect  rx_frame_in axi_ad9361/rx_frame_in
++ad_connect  rx_data_in axi_ad9361/rx_data_in
++ad_connect  tx_clk_out axi_ad9361/tx_clk_out
++ad_connect  tx_frame_out axi_ad9361/tx_frame_out
++ad_connect  tx_data_out axi_ad9361/tx_data_out
++ad_connect  enable axi_ad9361/enable
++ad_connect  txnrx axi_ad9361/txnrx
++ad_connect  up_enable axi_ad9361/up_enable
++ad_connect  up_txnrx axi_ad9361/up_txnrx
++
++ad_connect  axi_ad9361/tdd_sync GND
++ad_connect  sys_200m_clk axi_ad9361/delay_clk
++ad_connect  axi_ad9361/l_clk axi_ad9361/clk
++
++ad_connect axi_ad9361/l_clk rx_fir_decimator/aclk
++
++ad_connect axi_ad9361/adc_valid_i0 rx_fir_decimator/valid_in_0
++ad_connect axi_ad9361/adc_enable_i0 rx_fir_decimator/enable_in_0
++ad_connect axi_ad9361/adc_data_i0 rx_fir_decimator/data_in_0
++ad_connect axi_ad9361/adc_valid_q0 rx_fir_decimator/valid_in_1
++ad_connect axi_ad9361/adc_enable_q0 rx_fir_decimator/enable_in_1
++ad_connect axi_ad9361/adc_data_q0 rx_fir_decimator/data_in_1
++
++ad_connect axi_ad9361/l_clk cpack/clk
++ad_connect axi_ad9361/rst cpack/reset
++
++ad_connect axi_ad9361/adc_enable_i1 cpack/enable_2
++ad_connect axi_ad9361/adc_data_i1 cpack/fifo_wr_data_2
++ad_connect axi_ad9361/adc_enable_q1 cpack/enable_3
++ad_connect axi_ad9361/adc_data_q1 cpack/fifo_wr_data_3
++
++ad_connect cpack/enable_0 rx_fir_decimator/enable_out_0
++ad_connect cpack/enable_1 rx_fir_decimator/enable_out_1
++ad_connect cpack/fifo_wr_data_0 rx_fir_decimator/data_out_0
++ad_connect cpack/fifo_wr_data_1 rx_fir_decimator/data_out_1
++ad_connect rx_fir_decimator/valid_out_0 cpack/fifo_wr_en
++
++ad_connect axi_ad9361_adc_dma/fifo_wr cpack/packed_fifo_wr
++ad_connect axi_ad9361/up_adc_gpio_out decim_slice/Din
++ad_connect rx_fir_decimator/active decim_slice/Dout
++
++ad_connect axi_ad9361/l_clk tx_fir_interpolator/aclk
++
++ad_connect axi_ad9361/dac_enable_i0 tx_fir_interpolator/dac_enable_0
++ad_connect axi_ad9361/dac_valid_i0 tx_fir_interpolator/dac_valid_0
++ad_connect axi_ad9361/dac_data_i0 tx_fir_interpolator/data_out_0
++ad_connect axi_ad9361/dac_enable_q0 tx_fir_interpolator/dac_enable_1
++ad_connect axi_ad9361/dac_valid_q0 tx_fir_interpolator/dac_valid_1
++ad_connect axi_ad9361/dac_data_q0 tx_fir_interpolator/data_out_1
++
++ad_connect  axi_ad9361/l_clk tx_upack/clk
++ad_connect  axi_ad9361/rst tx_upack/reset
++
++ad_connect  tx_upack/fifo_rd_data_0  tx_fir_interpolator/data_in_0
++ad_connect  tx_upack/enable_0  tx_fir_interpolator/enable_out_0
++ad_connect  tx_upack/fifo_rd_data_1  tx_fir_interpolator/data_in_1
++ad_connect  tx_upack/enable_1  tx_fir_interpolator/enable_out_1
++
++ad_connect axi_ad9361/dac_enable_i1 tx_upack/enable_2
++ad_connect axi_ad9361/dac_data_i1 tx_upack/fifo_rd_data_2
++ad_connect axi_ad9361/dac_enable_q1 tx_upack/enable_3
++ad_connect axi_ad9361/dac_data_q1 tx_upack/fifo_rd_data_3
++
++ad_connect tx_upack/s_axis  axi_ad9361_dac_dma/m_axis
++
++ad_ip_instance ilvector_logic logic_or [list \
++  C_OPERATION {or} \
++  C_SIZE 1]
++
++ad_connect  logic_or/Op1  tx_fir_interpolator/valid_out_0
++ad_connect  logic_or/Op2  axi_ad9361/dac_valid_i1
++ad_connect  logic_or/Res  tx_upack/fifo_rd_en
++ad_connect  tx_upack/fifo_rd_underflow axi_ad9361/dac_dunf
++
++ad_connect axi_ad9361/up_dac_gpio_out interp_slice/Din
++ad_connect  tx_fir_interpolator/active interp_slice/Dout
++
++ad_connect  axi_ad9361/l_clk axi_ad9361_adc_dma/fifo_wr_clk
++ad_connect  axi_ad9361/l_clk axi_ad9361_dac_dma/m_axis_aclk
++ad_connect  cpack/fifo_wr_overflow axi_ad9361/adc_dovf
++
++# External TDD
++set TDD_CHANNEL_CNT 3
++set TDD_DEFAULT_POL 0b110
++set TDD_REG_WIDTH 32
++set TDD_BURST_WIDTH 32
++set TDD_SYNC_WIDTH 0
++set TDD_SYNC_INT 0
++set TDD_SYNC_EXT 1
++set TDD_SYNC_EXT_CDC 1
++ad_tdd_gen_create axi_tdd_0 $TDD_CHANNEL_CNT \
++                            $TDD_DEFAULT_POL \
++                            $TDD_REG_WIDTH \
++                            $TDD_BURST_WIDTH \
++                            $TDD_SYNC_WIDTH \
++                            $TDD_SYNC_INT \
++                            $TDD_SYNC_EXT \
++                            $TDD_SYNC_EXT_CDC
++
++ad_ip_instance ilvector_logic logic_inv [list \
++  C_OPERATION {not} \
++  C_SIZE 1]
++
++ad_connect logic_inv/Op1  axi_ad9361/rst
++ad_connect logic_inv/Res  axi_tdd_0/resetn
++ad_connect axi_ad9361/l_clk axi_tdd_0/clk
++ad_connect axi_tdd_0/sync_in tdd_ext_sync
++ad_connect axi_tdd_0/tdd_channel_0 txdata_o
++ad_connect axi_tdd_0/tdd_channel_1 axi_ad9361_adc_dma/sync
++ad_connect axi_tdd_0/tdd_channel_2 axi_ad9361_dac_dma/sync
++
++# interconnects
++# The order sets the interconnect master ports (M00..M04); it matches the
++# original ANTSDR design.
++
++ad_cpu_interconnect 0x79020000 axi_ad9361
++ad_cpu_interconnect 0x7C400000 axi_ad9361_adc_dma
++ad_cpu_interconnect 0x7C420000 axi_ad9361_dac_dma
++ad_cpu_interconnect 0x7C440000 axi_tdd_0
++ad_cpu_interconnect 0x43C00000 axi_vcxo_ctrl
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP1 {1}
++ad_connect sys_cpu_clk sys_ps7/S_AXI_HP1_ACLK
++ad_connect axi_ad9361_adc_dma/m_dest_axi sys_ps7/S_AXI_HP1
++
++# The DMAs see the whole 1 GiB of DDR.
++
++create_bd_addr_seg -range 0x40000000 -offset 0x00000000 \
++                    [get_bd_addr_spaces axi_ad9361_adc_dma/m_dest_axi] \
++                    [get_bd_addr_segs sys_ps7/S_AXI_HP1/HP1_DDR_LOWOCM] \
++                    SEG_sys_ps7_HP1_DDR_LOWOCM
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP2 {1}
++ad_connect sys_cpu_clk sys_ps7/S_AXI_HP2_ACLK
++ad_connect axi_ad9361_dac_dma/m_src_axi sys_ps7/S_AXI_HP2
++
++create_bd_addr_seg -range 0x40000000 -offset 0x00000000 \
++                    [get_bd_addr_spaces axi_ad9361_dac_dma/m_src_axi] \
++                    [get_bd_addr_segs sys_ps7/S_AXI_HP2/HP2_DDR_LOWOCM] \
++                    SEG_sys_ps7_HP2_DDR_LOWOCM
++
++ad_connect sys_cpu_clk axi_ad9361_dac_dma/m_src_axi_aclk
++ad_connect sys_cpu_clk axi_ad9361_adc_dma/m_dest_axi_aclk
++ad_connect sys_cpu_resetn axi_ad9361_adc_dma/m_dest_axi_aresetn
++ad_connect sys_cpu_resetn axi_ad9361_dac_dma/m_src_axi_aresetn
++
++# interrupts
++
++ad_cpu_interrupt ps-13 mb-13 axi_ad9361_adc_dma/irq
++ad_cpu_interrupt ps-12 mb-12 axi_ad9361_dac_dma/irq
+diff --git a/projects/ant/system_constr.xdc b/projects/ant/system_constr.xdc
+new file mode 100644
+index 0000000..1e9cd3c
+--- /dev/null
++++ b/projects/ant/system_constr.xdc
+@@ -0,0 +1,108 @@
++###############################################################################
++## Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E310 (ant) constraints. Pin assignments from the original ANTSDR
++# project; timing constraints as in projects/pluto.
++
++# ad9361
++
++set_property  -dict {PACKAGE_PIN  N20  IOSTANDARD LVCMOS18} [get_ports rx_clk_in]
++set_property  -dict {PACKAGE_PIN  U18  IOSTANDARD LVCMOS18} [get_ports rx_frame_in]
++set_property  -dict {PACKAGE_PIN  Y19  IOSTANDARD LVCMOS18} [get_ports rx_data_in[0]]
++set_property  -dict {PACKAGE_PIN  Y18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[1]]
++set_property  -dict {PACKAGE_PIN  V18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[2]]
++set_property  -dict {PACKAGE_PIN  V17  IOSTANDARD LVCMOS18} [get_ports rx_data_in[3]]
++set_property  -dict {PACKAGE_PIN  W20  IOSTANDARD LVCMOS18} [get_ports rx_data_in[4]]
++set_property  -dict {PACKAGE_PIN  V20  IOSTANDARD LVCMOS18} [get_ports rx_data_in[5]]
++set_property  -dict {PACKAGE_PIN  R17  IOSTANDARD LVCMOS18} [get_ports rx_data_in[6]]
++set_property  -dict {PACKAGE_PIN  R16  IOSTANDARD LVCMOS18} [get_ports rx_data_in[7]]
++set_property  -dict {PACKAGE_PIN  W19  IOSTANDARD LVCMOS18} [get_ports rx_data_in[8]]
++set_property  -dict {PACKAGE_PIN  W18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[9]]
++set_property  -dict {PACKAGE_PIN  W16  IOSTANDARD LVCMOS18} [get_ports rx_data_in[10]]
++set_property  -dict {PACKAGE_PIN  V16  IOSTANDARD LVCMOS18} [get_ports rx_data_in[11]]
++
++set_property  -dict {PACKAGE_PIN  N18  IOSTANDARD LVCMOS18} [get_ports tx_clk_out]
++set_property  -dict {PACKAGE_PIN  Y16  IOSTANDARD LVCMOS18} [get_ports tx_frame_out]
++set_property  -dict {PACKAGE_PIN  Y14  IOSTANDARD LVCMOS18} [get_ports tx_data_out[0]]
++set_property  -dict {PACKAGE_PIN  W14  IOSTANDARD LVCMOS18} [get_ports tx_data_out[1]]
++set_property  -dict {PACKAGE_PIN  U12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[2]]
++set_property  -dict {PACKAGE_PIN  T12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[3]]
++set_property  -dict {PACKAGE_PIN  U15  IOSTANDARD LVCMOS18} [get_ports tx_data_out[4]]
++set_property  -dict {PACKAGE_PIN  U14  IOSTANDARD LVCMOS18} [get_ports tx_data_out[5]]
++set_property  -dict {PACKAGE_PIN  U17  IOSTANDARD LVCMOS18} [get_ports tx_data_out[6]]
++set_property  -dict {PACKAGE_PIN  T16  IOSTANDARD LVCMOS18} [get_ports tx_data_out[7]]
++set_property  -dict {PACKAGE_PIN  W13  IOSTANDARD LVCMOS18} [get_ports tx_data_out[8]]
++set_property  -dict {PACKAGE_PIN  V12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[9]]
++set_property  -dict {PACKAGE_PIN  W15  IOSTANDARD LVCMOS18} [get_ports tx_data_out[10]]
++set_property  -dict {PACKAGE_PIN  V15  IOSTANDARD LVCMOS18} [get_ports tx_data_out[11]]
++
++set_property  -dict {PACKAGE_PIN  T11  IOSTANDARD LVCMOS18} [get_ports gpio_status[0]]
++set_property  -dict {PACKAGE_PIN  T14  IOSTANDARD LVCMOS18} [get_ports gpio_status[1]]
++set_property  -dict {PACKAGE_PIN  T15  IOSTANDARD LVCMOS18} [get_ports gpio_status[2]]
++set_property  -dict {PACKAGE_PIN  T17  IOSTANDARD LVCMOS18} [get_ports gpio_status[3]]
++set_property  -dict {PACKAGE_PIN  T19  IOSTANDARD LVCMOS18} [get_ports gpio_status[4]]
++set_property  -dict {PACKAGE_PIN  T20  IOSTANDARD LVCMOS18} [get_ports gpio_status[5]]
++set_property  -dict {PACKAGE_PIN  U13  IOSTANDARD LVCMOS18} [get_ports gpio_status[6]]
++set_property  -dict {PACKAGE_PIN  V13  IOSTANDARD LVCMOS18} [get_ports gpio_status[7]]
++
++set_property  -dict {PACKAGE_PIN  T10  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[0]]
++set_property  -dict {PACKAGE_PIN  Y12  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[1]]
++set_property  -dict {PACKAGE_PIN  Y13  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[2]]
++set_property  -dict {PACKAGE_PIN  V11  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[3]]
++
++set_property  -dict {PACKAGE_PIN  P16  IOSTANDARD LVCMOS18} [get_ports gpio_en_agc]
++set_property  -dict {PACKAGE_PIN  N17  IOSTANDARD LVCMOS18} [get_ports gpio_resetb]
++
++set_property  -dict {PACKAGE_PIN  R18  IOSTANDARD LVCMOS18} [get_ports enable]
++set_property  -dict {PACKAGE_PIN  P14  IOSTANDARD LVCMOS18} [get_ports txnrx]
++
++set_property  -dict {PACKAGE_PIN  P18  IOSTANDARD LVCMOS18 PULLTYPE PULLUP} [get_ports spi_csn]
++set_property  -dict {PACKAGE_PIN  R14  IOSTANDARD LVCMOS18} [get_ports spi_clk]
++set_property  -dict {PACKAGE_PIN  P15  IOSTANDARD LVCMOS18} [get_ports spi_mosi]
++set_property  -dict {PACKAGE_PIN  R19  IOSTANDARD LVCMOS18} [get_ports spi_miso]
++
++# M15 is the AD9361 CLK_OUT ball. The original constraint file placed a port
++# "clk_out" there, but the top level has no such port, so the constraint
++# matched nothing. It is left out; the pin stays unused, as before.
++
++# VCXO, reference inputs and VCXO tuning DAC
++
++set_property  -dict {PACKAGE_PIN  K17  IOSTANDARD LVCMOS33} [get_ports CLK_40MHz_FPGA]
++set_property  -dict {PACKAGE_PIN  T9   IOSTANDARD LVCMOS18} [get_ports CLKIN_10MHz]
++set_property  -dict {PACKAGE_PIN  V6   IOSTANDARD LVCMOS18} [get_ports CLKIN_10MHz_REQ]
++set_property  -dict {PACKAGE_PIN  J18  IOSTANDARD LVCMOS33} [get_ports PPS_IN]
++set_property  -dict {PACKAGE_PIN  K16  IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_nSYNC]
++set_property  -dict {PACKAGE_PIN  J16  IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_SCLK]
++set_property  -dict {PACKAGE_PIN  J15  IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_DIN]
++
++# RF front-end switch controls (EMIO GPIO 32..39)
++
++set_property  -dict {PACKAGE_PIN  G14  IOSTANDARD LVCMOS33} [get_ports VCRX1_H]
++set_property  -dict {PACKAGE_PIN  C20  IOSTANDARD LVCMOS33} [get_ports VCRX1_L]
++set_property  -dict {PACKAGE_PIN  B19  IOSTANDARD LVCMOS33} [get_ports VCTX1_H]
++set_property  -dict {PACKAGE_PIN  B20  IOSTANDARD LVCMOS33} [get_ports VCTX1_L]
++set_property  -dict {PACKAGE_PIN  E17  IOSTANDARD LVCMOS33} [get_ports VCRX2_H]
++set_property  -dict {PACKAGE_PIN  A20  IOSTANDARD LVCMOS33} [get_ports VCRX2_L]
++set_property  -dict {PACKAGE_PIN  D18  IOSTANDARD LVCMOS33} [get_ports VCTX2_H]
++set_property  -dict {PACKAGE_PIN  D19  IOSTANDARD LVCMOS33} [get_ports VCTX2_L]
++
++# clocks
++
++create_clock -name rx_clk -period  16.27 [get_ports rx_clk_in]
++
++create_clock -name clk_fpga_0 -period 10 [get_pins "i_system_wrapper/system_i/sys_ps7/inst/PS7_i/FCLKCLK[0]"]
++create_clock -name clk_fpga_1 -period  5 [get_pins "i_system_wrapper/system_i/sys_ps7/inst/PS7_i/FCLKCLK[1]"]
++
++create_clock -name spi0_clk      -period 40   [get_pins -hier */EMIOSPI0SCLKO]
++
++set_input_jitter clk_fpga_0 0.3
++set_input_jitter clk_fpga_1 0.15
++
++# CLK_40MHz_FPGA (VCXO, 40 MHz) feeds the PLL inside axi_vcxo_ctrl. The
++# original project has no clock constraint for it, so that logic is not timed;
++# this is kept as is. See projects/ant/README.md before adding one.
++
++set_false_path -from [get_pins {i_system_wrapper/system_i/axi_ad9361/inst/i_rx/i_up_adc_common/up_adc_gpio_out_int_reg[0]/C}]
++set_false_path -from [get_pins {i_system_wrapper/system_i/axi_ad9361/inst/i_tx/i_up_dac_common/up_dac_gpio_out_int_reg[0]/C}]
+diff --git a/projects/ant/system_project.tcl b/projects/ant/system_project.tcl
+new file mode 100644
+index 0000000..9224bc2
+--- /dev/null
++++ b/projects/ant/system_project.tcl
+@@ -0,0 +1,23 @@
++###############################################################################
++## Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E310 (ant): Zynq-7020 + AD9361, derived from projects/pluto.
++
++source ../../scripts/adi_env.tcl
++source $ad_hdl_dir/projects/scripts/adi_project_xilinx.tcl
++source $ad_hdl_dir/projects/scripts/adi_board.tcl
++
++adi_project_create ant 0 {} "xc7z020clg400-2"
++
++adi_project_files ant [list \
++  "system_top.v" \
++  "system_constr.xdc" \
++  "$ad_hdl_dir/library/common/ad_iobuf.v"]
++
++# As in the original ANTSDR project: the PS7 IP's own constraint file is not
++# used. The MIO/DDR pins are dedicated PS pins and are configured by the FSBL.
++set_property is_enabled false [get_files  *system_sys_ps7_0.xdc]
++adi_project_run ant
++source $ad_hdl_dir/library/axi_ad9361/axi_ad9361_delay.tcl
+diff --git a/projects/ant/system_top.v b/projects/ant/system_top.v
+new file mode 100644
+index 0000000..41c851a
+--- /dev/null
++++ b/projects/ant/system_top.v
+@@ -0,0 +1,210 @@
++// ***************************************************************************
++// ***************************************************************************
++// Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++//
++// In this HDL repository, there are many different and unique modules, consisting
++// of various HDL (Verilog or VHDL) components. The individual modules are
++// developed independently, and may be accompanied by separate and unique license
++// terms.
++//
++// The user should read each of these license terms, and understand the
++// freedoms and responsibilities that he or she has by using this source/core.
++//
++// This core is distributed in the hope that it will be useful, but WITHOUT ANY
++// WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
++// A PARTICULAR PURPOSE.
++//
++// Redistribution and use of source or resulting binaries, with or without modification
++// of this file, are permitted under one of the following two license terms:
++//
++//   1. The GNU General Public License version 2 as published by the
++//      Free Software Foundation, which can be found in the top level directory
++//      of this repository (LICENSE_GPL2), and also online at:
++//      <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>
++//
++// OR
++//
++//   2. An ADI specific BSD license, which can be found in the top level directory
++//      of this repository (LICENSE_ADIBSD), and also on-line at:
++//      https://github.com/analogdevicesinc/hdl/blob/main/LICENSE_ADIBSD
++//      This will allow to generate bit files and not release the source code,
++//      as long as it attaches to an ADI device.
++//
++// ***************************************************************************
++// ***************************************************************************
++
++// ANTSDR E310 (ant) top level, derived from projects/pluto.
++//
++// EMIO GPIO map (Linux gpio number = 54 + bit):
++//   [13: 0]  AD9361 resetb, en_agc, ctl[3:0], status[7:0] (as on pluto)
++//   [16:14]  loopback; 15 = up_enable, 16 = up_txnrx (as on pluto)
++//   [39:32]  RF switch controls VCRX1_H .. VCTX2_L (outputs, read back)
++//   others   unused, read as 0
++
++`timescale 1ns/100ps
++
++module system_top (
++
++  inout   [14:0]  ddr_addr,
++  inout   [ 2:0]  ddr_ba,
++  inout           ddr_cas_n,
++  inout           ddr_ck_n,
++  inout           ddr_ck_p,
++  inout           ddr_cke,
++  inout           ddr_cs_n,
++  inout   [ 3:0]  ddr_dm,
++  inout   [31:0]  ddr_dq,
++  inout   [ 3:0]  ddr_dqs_n,
++  inout   [ 3:0]  ddr_dqs_p,
++  inout           ddr_odt,
++  inout           ddr_ras_n,
++  inout           ddr_reset_n,
++  inout           ddr_we_n,
++
++  inout           fixed_io_ddr_vrn,
++  inout           fixed_io_ddr_vrp,
++  inout   [53:0]  fixed_io_mio,
++  inout           fixed_io_ps_clk,
++  inout           fixed_io_ps_porb,
++  inout           fixed_io_ps_srstb,
++
++  input           rx_clk_in,
++  input           rx_frame_in,
++  input   [11:0]  rx_data_in,
++  output          tx_clk_out,
++  output          tx_frame_out,
++  output  [11:0]  tx_data_out,
++
++  output          enable,
++  output          txnrx,
++
++  inout           gpio_resetb,
++  inout           gpio_en_agc,
++  inout   [ 3:0]  gpio_ctl,
++  inout   [ 7:0]  gpio_status,
++
++  output          spi_csn,
++  output          spi_clk,
++  output          spi_mosi,
++  input           spi_miso,
++
++  // 40 MHz VCXO
++  input           CLK_40MHz_FPGA,
++  // external reference: 10 MHz or PPS, selected by software
++  input           PPS_IN,
++  input           CLKIN_10MHz,
++  output          CLKIN_10MHz_REQ,
++
++  // VCXO tuning DAC
++  output          CLK_40M_DAC_nSYNC,
++  output          CLK_40M_DAC_SCLK,
++  output          CLK_40M_DAC_DIN,
++
++  // RF front-end switch controls
++  output          VCRX1_H,
++  output          VCRX1_L,
++  output          VCTX1_H,
++  output          VCTX1_L,
++  output          VCRX2_H,
++  output          VCRX2_L,
++  output          VCTX2_H,
++  output          VCTX2_L
++);
++
++  // internal signals
++
++  wire    [63:0]  gpio_i;
++  wire    [63:0]  gpio_o;
++  wire    [63:0]  gpio_t;
++
++  // instantiations
++
++  ad_iobuf #(
++    .DATA_WIDTH(14)
++  ) i_iobuf (
++    .dio_t (gpio_t[13:0]),
++    .dio_i (gpio_o[13:0]),
++    .dio_o (gpio_i[13:0]),
++    .dio_p ({ gpio_resetb,        // 13:13
++              gpio_en_agc,        // 12:12
++              gpio_ctl,           // 11: 8
++              gpio_status}));     //  7: 0
++
++  assign gpio_i[16:14] = gpio_o[16:14];
++  assign gpio_i[31:17] = 15'd0;
++  assign gpio_i[39:32] = gpio_o[39:32];
++  assign gpio_i[63:40] = 24'd0;
++
++  assign VCRX1_H = gpio_o[32];
++  assign VCRX1_L = gpio_o[33];
++  assign VCTX1_H = gpio_o[34];
++  assign VCTX1_L = gpio_o[35];
++  assign VCRX2_H = gpio_o[36];
++  assign VCRX2_L = gpio_o[37];
++  assign VCTX2_H = gpio_o[38];
++  assign VCTX2_L = gpio_o[39];
++
++  assign CLKIN_10MHz_REQ = 1'b1;
++
++  system_wrapper i_system_wrapper (
++    .CLKIN_10MHz (CLKIN_10MHz),
++    .CLK_40MHz_FPGA (CLK_40MHz_FPGA),
++    .CLK_40M_DAC_DIN (CLK_40M_DAC_DIN),
++    .CLK_40M_DAC_SCLK (CLK_40M_DAC_SCLK),
++    .CLK_40M_DAC_nSYNC (CLK_40M_DAC_nSYNC),
++    .PPS_GPS (1'b0),
++    .PPS_IN (PPS_IN),
++    .PPS_LED (),
++    .PPS_LOCKED (),
++    .REF_10M_LOCKED (),
++    .ddr_addr (ddr_addr),
++    .ddr_ba (ddr_ba),
++    .ddr_cas_n (ddr_cas_n),
++    .ddr_ck_n (ddr_ck_n),
++    .ddr_ck_p (ddr_ck_p),
++    .ddr_cke (ddr_cke),
++    .ddr_cs_n (ddr_cs_n),
++    .ddr_dm (ddr_dm),
++    .ddr_dq (ddr_dq),
++    .ddr_dqs_n (ddr_dqs_n),
++    .ddr_dqs_p (ddr_dqs_p),
++    .ddr_odt (ddr_odt),
++    .ddr_ras_n (ddr_ras_n),
++    .ddr_reset_n (ddr_reset_n),
++    .ddr_we_n (ddr_we_n),
++    .enable (enable),
++    .fixed_io_ddr_vrn (fixed_io_ddr_vrn),
++    .fixed_io_ddr_vrp (fixed_io_ddr_vrp),
++    .fixed_io_mio (fixed_io_mio),
++    .fixed_io_ps_clk (fixed_io_ps_clk),
++    .fixed_io_ps_porb (fixed_io_ps_porb),
++    .fixed_io_ps_srstb (fixed_io_ps_srstb),
++    .gpio_i (gpio_i),
++    .gpio_o (gpio_o),
++    .gpio_t (gpio_t),
++    .rx_clk_in (rx_clk_in),
++    .rx_data_in (rx_data_in),
++    .rx_frame_in (rx_frame_in),
++
++    .spi0_clk_i (1'b0),
++    .spi0_clk_o (spi_clk),
++    .spi0_csn_0_o (spi_csn),
++    .spi0_csn_1_o (),
++    .spi0_csn_2_o (),
++    .spi0_csn_i (1'b1),
++    .spi0_sdi_i (spi_miso),
++    .spi0_sdo_i (1'b0),
++    .spi0_sdo_o (spi_mosi),
++
++    // no external TDD sync input on this board
++    .tdd_ext_sync (1'b0),
++    .txdata_o (),
++
++    .tx_clk_out (tx_clk_out),
++    .tx_data_out (tx_data_out),
++    .tx_frame_out (tx_frame_out),
++    .txnrx (txnrx),
++    .up_enable (gpio_o[15]),
++    .up_txnrx (gpio_o[16]));
++
++endmodule
+diff --git a/projects/e200/Makefile b/projects/e200/Makefile
+new file mode 100644
+index 0000000..e5cd788
+--- /dev/null
++++ b/projects/e200/Makefile
+@@ -0,0 +1,25 @@
++####################################################################################
++## Copyright (c) 2018 - 2023 Analog Devices, Inc.
++### SPDX short identifier: BSD-1-Clause
++## ANTSDR E200 (e200): derived from projects/pluto.
++####################################################################################
++
++PROJECT_NAME := e200
++
++M_DEPS += ../common/xilinx/adi_fir_filter_constr.xdc
++M_DEPS += ../common/xilinx/adi_fir_filter_bd.tcl
++M_DEPS += ../../library/util_cdc/sync_bits.v
++M_DEPS += ../../library/common/util_pulse_gen.v
++M_DEPS += ../../library/common/ad_iobuf.v
++M_DEPS += ../../library/common/ad_bus_mux.v
++M_DEPS += ../../library/axi_tdd/scripts/axi_tdd.tcl
++M_DEPS += ../../library/axi_ad9361/axi_ad9361_delay.tcl
++
++LIB_DEPS += axi_ad9361
++LIB_DEPS += axi_dmac
++LIB_DEPS += axi_tdd
++LIB_DEPS += axi_vcxo_ctrl
++LIB_DEPS += util_pack/util_cpack2
++LIB_DEPS += util_pack/util_upack2
++
++include ../scripts/project-xilinx.mk
+diff --git a/projects/e200/README.md b/projects/e200/README.md
+new file mode 100644
+index 0000000..d9df6c7
+--- /dev/null
++++ b/projects/e200/README.md
+@@ -0,0 +1,34 @@
++# ANTSDR E200 (e200) HDL Project
++
++MicroPhase ANTSDR E200: Zynq-7020 (`xc7z020clg400-2`) + AD9361, 512 MiB
++DDR3 (16-bit), Gigabit Ethernet through a PL RGMII bridge (GEM0 over EMIO +
++`gmii_to_rgmii`), QSPI, SD card, USB OTG, UART0 on MIO 14..15, UART1 over
++EMIO.
++
++Ported from MicroPhase's ANTSDR firmware (plutosdr-fw v0.39). Built on
++`projects/pluto`; see `projects/ant/README.md` for the parts all ANTSDR
++projects share (axi_vcxo_ctrl, TDD/DMA wiring, CLK_40MHz_FPGA constraint).
++
++```
++cd projects/e200
++make
++```
++
++UNVERIFIED: no e200 hardware and no e200 reference bitstream were available
++for this port.
++
++## Changes against the original e200 top level
++
++- DDR data/strobe ports sized for the 16-bit bus (`ddr_dq[15:0]`,
++  `ddr_dm/dqs[1:0]`); the original declared `ddr_dq[31:0]`.
++- `fixed_io_mio` is `[53:0]`; the original declared `[31:0]`, which left
++  MIO 32..53 (USB, SD, MDIO pins of the PS) unconnected in the netlist.
++- The GPIOB I/O buffer is 6 bits wide, matching `GPIOB[5:0]` and EMIO GPIO
++  35..40; the original instantiated 8 bits.
++- `eth_rst_n` is a constant 1 (PHY out of reset). The original drove it
++  both from a constant and from an I/O buffer on EMIO GPIO 14 (two drivers
++  on one pin). The constant is kept because the original device tree
++  declares that GPIO as an active-high reset on the GEM node, which would
++  hold the PHY in reset whenever Linux deasserts it. EMIO GPIO 14 now reads
++  back its own output.
++- The unused pluto PL_GPIO/phaser logic (undeclared nets) is removed.
+diff --git a/projects/e200/system_bd.tcl b/projects/e200/system_bd.tcl
+new file mode 100644
+index 0000000..f05daad
+--- /dev/null
++++ b/projects/e200/system_bd.tcl
+@@ -0,0 +1,425 @@
++###############################################################################
++## Copyright (C) 2014-2025 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E200 (e200) block design.
++#
++# Derived from projects/pluto. Board-specific changes:
++#  - Zynq-7020 (clg400), 16-bit DDR3 (512 MiB), both MIO banks at 3.3 V
++#  - GEM0 over EMIO, RGMII and MDIO through gmii_to_rgmii in the PL
++#  - UART0 on MIO 14..15, UART1 on EMIO (emio_uart1_*), SD0, I2C0, QSPI,
++#    USB0 (reset on MIO 47)
++#  - 64 EMIO GPIOs (bits 35..40 go to the GPIOB header)
++#  - axi_vcxo_ctrl at 0x43c00000 (DAC: LTC2630)
++#  - no axi_quad_spi and no axi_iic
++#
++# UNVERIFIED: unlike ant, no working e200 bitstream was available to check
++# this design against.
++
++# create board design
++source $ad_hdl_dir/projects/common/xilinx/adi_fir_filter_bd.tcl
++source $ad_hdl_dir/library/axi_tdd/scripts/axi_tdd.tcl
++
++# default ports
++
++create_bd_intf_port -mode Master -vlnv xilinx.com:interface:ddrx_rtl:1.0 ddr
++create_bd_intf_port -mode Master -vlnv xilinx.com:display_processing_system7:fixedio_rtl:1.0 fixed_io
++create_bd_intf_port -mode Master -vlnv xilinx.com:interface:mdio_rtl:1.0 MDIO_PHY
++create_bd_intf_port -mode Master -vlnv xilinx.com:interface:rgmii_rtl:1.0 RGMII
++
++create_bd_port -dir I emio_uart1_rxd
++create_bd_port -dir O emio_uart1_txd
++
++create_bd_port -dir O spi0_csn_2_o
++create_bd_port -dir O spi0_csn_1_o
++create_bd_port -dir O spi0_csn_0_o
++create_bd_port -dir I spi0_csn_i
++create_bd_port -dir I spi0_clk_i
++create_bd_port -dir O spi0_clk_o
++create_bd_port -dir I spi0_sdo_i
++create_bd_port -dir O spi0_sdo_o
++create_bd_port -dir I spi0_sdi_i
++
++create_bd_port -dir I -from 63 -to 0 gpio_i
++create_bd_port -dir O -from 63 -to 0 gpio_o
++create_bd_port -dir O -from 63 -to 0 gpio_t
++
++create_bd_port -dir O txdata_o
++create_bd_port -dir I tdd_ext_sync
++
++# VCXO / reference clock ports
++
++create_bd_port -dir I CLK_40MHz_FPGA
++create_bd_port -dir I CLKIN_10MHz
++create_bd_port -dir I PPS_IN
++create_bd_port -dir I PPS_GPS
++create_bd_port -dir O CLK_40M_DAC_nSYNC
++create_bd_port -dir O CLK_40M_DAC_SCLK
++create_bd_port -dir O CLK_40M_DAC_DIN
++create_bd_port -dir O PPS_LED
++create_bd_port -dir O PPS_LOCKED
++create_bd_port -dir O REF_10M_LOCKED
++
++# instance: sys_ps7
++
++ad_ip_instance processing_system7 sys_ps7
++
++# ps7 settings
++# Same parameters, in the same order, as the original ANTSDR design (each
++# assignment is validated by the PS7 IP on its own, so the order matters).
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_PRESET_BANK0_VOLTAGE {LVCMOS 3.3V}
++ad_ip_parameter sys_ps7 CONFIG.PCW_PRESET_BANK1_VOLTAGE {LVCMOS 3.3V}
++ad_ip_parameter sys_ps7 CONFIG.PCW_PACKAGE_NAME clg400
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_MIO_GPIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_ENET0_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_GRP_MDIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_GRP_MDIO_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP1 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP2 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_CLK1_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_RST1_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ 100.0
++ad_ip_parameter sys_ps7 CONFIG.PCW_FPGA1_PERIPHERAL_FREQMHZ 200.0
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_EMIO_GPIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_EMIO_GPIO_IO 64
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI1_PERIPHERAL_ENABLE 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_I2C0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_I2C0_I2C0_IO {MIO 10 .. 11}
++ad_ip_parameter sys_ps7 CONFIG.PCW_SD0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SDIO_PERIPHERAL_FREQMHZ 50
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART0_UART0_IO {MIO 14 .. 15}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART1_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART1_UART1_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_I2C1_PERIPHERAL_ENABLE 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_QSPI_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_QSPI_GRP_SINGLE_SS_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI0_SPI0_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_TTC0_PERIPHERAL_ENABLE 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_FABRIC_INTERRUPT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_MIO_GPIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_MIO_GPIO_IO MIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_RESET_IO {MIO 47}
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_RESET_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_IRQ_F2P_INTR 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_IRQ_F2P_MODE REVERSE
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_0_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_9_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_10_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_11_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_48_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_49_PULLUP {disabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_53_PULLUP {enabled}
++
++# DDR3 MT41J256M16 RE-125 (16-bit bus, 512 MiB)
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_PARTNO {MT41J256M16 RE-125}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BUS_WIDTH {16 Bit}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_USE_INTERNAL_VREF 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_WRITE_LEVEL 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_READ_GATE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_DATA_EYE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_DQS_TO_CLK_DELAY_0 0.048
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_DQS_TO_CLK_DELAY_1 0.050
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BOARD_DELAY0 0.241
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BOARD_DELAY1 0.240
++
++ad_ip_instance ilconcat sys_concat_intc
++ad_ip_parameter sys_concat_intc CONFIG.NUM_PORTS 16
++
++ad_ip_instance proc_sys_reset sys_rstgen
++ad_ip_parameter sys_rstgen CONFIG.C_EXT_RST_WIDTH 1
++
++# system reset/clock definitions
++
++ad_connect  sys_cpu_clk sys_ps7/FCLK_CLK0
++ad_connect  sys_200m_clk sys_ps7/FCLK_CLK1
++ad_connect  sys_cpu_reset sys_rstgen/peripheral_reset
++ad_connect  sys_cpu_resetn sys_rstgen/peripheral_aresetn
++ad_connect  sys_cpu_clk sys_rstgen/slowest_sync_clk
++ad_connect  sys_rstgen/ext_reset_in sys_ps7/FCLK_RESET0_N
++
++# interface connections
++
++ad_connect  ddr sys_ps7/DDR
++ad_connect  gpio_i sys_ps7/GPIO_I
++ad_connect  gpio_o sys_ps7/GPIO_O
++ad_connect  gpio_t sys_ps7/GPIO_T
++ad_connect  fixed_io sys_ps7/FIXED_IO
++
++# uart connections
++
++ad_connect  emio_uart1_rxd sys_ps7/UART1_RX
++ad_connect  emio_uart1_txd sys_ps7/UART1_TX
++
++# ps7 spi connections
++
++ad_connect  spi0_csn_2_o sys_ps7/SPI0_SS2_O
++ad_connect  spi0_csn_1_o sys_ps7/SPI0_SS1_O
++ad_connect  spi0_csn_0_o sys_ps7/SPI0_SS_O
++ad_connect  spi0_csn_i sys_ps7/SPI0_SS_I
++ad_connect  spi0_clk_i sys_ps7/SPI0_SCLK_I
++ad_connect  spi0_clk_o sys_ps7/SPI0_SCLK_O
++ad_connect  spi0_sdo_i sys_ps7/SPI0_MOSI_I
++ad_connect  spi0_sdo_o sys_ps7/SPI0_MOSI_O
++ad_connect  spi0_sdi_i sys_ps7/SPI0_MISO_I
++
++# interrupts
++
++ad_connect  sys_concat_intc/dout sys_ps7/IRQ_F2P
++ad_connect  sys_concat_intc/In15 GND
++ad_connect  sys_concat_intc/In14 GND
++ad_connect  sys_concat_intc/In13 GND
++ad_connect  sys_concat_intc/In12 GND
++ad_connect  sys_concat_intc/In11 GND
++ad_connect  sys_concat_intc/In10 GND
++ad_connect  sys_concat_intc/In9 GND
++ad_connect  sys_concat_intc/In8 GND
++ad_connect  sys_concat_intc/In7 GND
++ad_connect  sys_concat_intc/In6 GND
++ad_connect  sys_concat_intc/In5 GND
++ad_connect  sys_concat_intc/In4 GND
++ad_connect  sys_concat_intc/In3 GND
++ad_connect  sys_concat_intc/In2 GND
++ad_connect  sys_concat_intc/In1 GND
++ad_connect  sys_concat_intc/In0 GND
++
++# ethernet: GEM0 over EMIO, RGMII in the PL (gmii_to_rgmii)
++
++ad_ip_instance gmii_to_rgmii sys_rgmii
++ad_ip_parameter sys_rgmii CONFIG.SupportLevel Include_Shared_Logic_in_Core
++
++ad_connect  sys_rgmii/tx_reset sys_rstgen/peripheral_reset
++ad_connect  sys_rgmii/rx_reset sys_rstgen/peripheral_reset
++ad_connect  sys_rgmii/clkin sys_ps7/FCLK_CLK1
++ad_connect  sys_ps7/MDIO_ETHERNET_0 sys_rgmii/MDIO_GEM
++ad_connect  sys_ps7/GMII_ETHERNET_0 sys_rgmii/GMII
++ad_connect  sys_rgmii/MDIO_PHY MDIO_PHY
++ad_connect  sys_rgmii/RGMII RGMII
++
++# vcxo control
++
++ad_ip_instance axi_vcxo_ctrl axi_vcxo_ctrl
++
++ad_connect  CLK_40MHz_FPGA axi_vcxo_ctrl/CLK_40MHz_FPGA
++ad_connect  CLKIN_10MHz axi_vcxo_ctrl/CLKIN_10MHz
++ad_connect  PPS_IN axi_vcxo_ctrl/PPS_IN
++ad_connect  PPS_GPS axi_vcxo_ctrl/PPS_GPS
++ad_connect  CLK_40M_DAC_nSYNC axi_vcxo_ctrl/CLK_40M_DAC_nSYNC
++ad_connect  CLK_40M_DAC_SCLK axi_vcxo_ctrl/CLK_40M_DAC_SCLK
++ad_connect  CLK_40M_DAC_DIN axi_vcxo_ctrl/CLK_40M_DAC_DIN
++ad_connect  PPS_LED axi_vcxo_ctrl/PPS_LED
++ad_connect  PPS_LOCKED axi_vcxo_ctrl/PPS_LOCKED
++ad_connect  REF_10M_LOCKED axi_vcxo_ctrl/REF_10M_LOCKED
++
++# ad9361
++
++create_bd_port -dir I rx_clk_in
++create_bd_port -dir I rx_frame_in
++create_bd_port -dir I -from 11 -to 0 rx_data_in
++
++create_bd_port -dir O tx_clk_out
++create_bd_port -dir O tx_frame_out
++create_bd_port -dir O -from 11 -to 0 tx_data_out
++
++create_bd_port -dir O enable
++create_bd_port -dir O txnrx
++create_bd_port -dir I up_enable
++create_bd_port -dir I up_txnrx
++
++# ad9361 core(s)
++
++ad_ip_instance axi_ad9361 axi_ad9361
++ad_ip_parameter axi_ad9361 CONFIG.ID 0
++ad_ip_parameter axi_ad9361 CONFIG.CMOS_OR_LVDS_N 1
++ad_ip_parameter axi_ad9361 CONFIG.MODE_1R1T 0
++ad_ip_parameter axi_ad9361 CONFIG.ADC_INIT_DELAY 21
++
++ad_ip_instance axi_dmac axi_ad9361_dac_dma
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_TYPE_SRC 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_TYPE_DEST 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.CYCLIC 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.SYNC_TRANSFER_START 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.AXI_SLICE_SRC 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.AXI_SLICE_DEST 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_2D_TRANSFER 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_DATA_WIDTH_DEST 64
++
++ad_add_interpolation_filter "tx_fir_interpolator" 8 2 1 {61.44} {7.68} \
++                             "$ad_hdl_dir/library/util_fir_int/coefile_int.coe"
++ad_ip_instance ilslice interp_slice
++ad_ip_instance util_upack2 tx_upack
++
++ad_ip_instance axi_dmac axi_ad9361_adc_dma
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_TYPE_SRC 2
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_TYPE_DEST 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.CYCLIC 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.SYNC_TRANSFER_START 1
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.AXI_SLICE_SRC 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.AXI_SLICE_DEST 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_2D_TRANSFER 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_DATA_WIDTH_SRC 64
++
++ad_add_decimation_filter "rx_fir_decimator" 8 2 1 {61.44} {61.44} \
++                         "$ad_hdl_dir/library/util_fir_int/coefile_int.coe"
++ad_ip_instance ilslice decim_slice
++ad_ip_instance util_cpack2 cpack
++
++# connections
++
++ad_connect  rx_clk_in axi_ad9361/rx_clk_in
++ad_connect  rx_frame_in axi_ad9361/rx_frame_in
++ad_connect  rx_data_in axi_ad9361/rx_data_in
++ad_connect  tx_clk_out axi_ad9361/tx_clk_out
++ad_connect  tx_frame_out axi_ad9361/tx_frame_out
++ad_connect  tx_data_out axi_ad9361/tx_data_out
++ad_connect  enable axi_ad9361/enable
++ad_connect  txnrx axi_ad9361/txnrx
++ad_connect  up_enable axi_ad9361/up_enable
++ad_connect  up_txnrx axi_ad9361/up_txnrx
++
++ad_connect  axi_ad9361/tdd_sync GND
++ad_connect  sys_200m_clk axi_ad9361/delay_clk
++ad_connect  axi_ad9361/l_clk axi_ad9361/clk
++
++ad_connect axi_ad9361/l_clk rx_fir_decimator/aclk
++
++ad_connect axi_ad9361/adc_valid_i0 rx_fir_decimator/valid_in_0
++ad_connect axi_ad9361/adc_enable_i0 rx_fir_decimator/enable_in_0
++ad_connect axi_ad9361/adc_data_i0 rx_fir_decimator/data_in_0
++ad_connect axi_ad9361/adc_valid_q0 rx_fir_decimator/valid_in_1
++ad_connect axi_ad9361/adc_enable_q0 rx_fir_decimator/enable_in_1
++ad_connect axi_ad9361/adc_data_q0 rx_fir_decimator/data_in_1
++
++ad_connect axi_ad9361/l_clk cpack/clk
++ad_connect axi_ad9361/rst cpack/reset
++
++ad_connect axi_ad9361/adc_enable_i1 cpack/enable_2
++ad_connect axi_ad9361/adc_data_i1 cpack/fifo_wr_data_2
++ad_connect axi_ad9361/adc_enable_q1 cpack/enable_3
++ad_connect axi_ad9361/adc_data_q1 cpack/fifo_wr_data_3
++
++ad_connect cpack/enable_0 rx_fir_decimator/enable_out_0
++ad_connect cpack/enable_1 rx_fir_decimator/enable_out_1
++ad_connect cpack/fifo_wr_data_0 rx_fir_decimator/data_out_0
++ad_connect cpack/fifo_wr_data_1 rx_fir_decimator/data_out_1
++ad_connect rx_fir_decimator/valid_out_0 cpack/fifo_wr_en
++
++ad_connect axi_ad9361_adc_dma/fifo_wr cpack/packed_fifo_wr
++ad_connect axi_ad9361/up_adc_gpio_out decim_slice/Din
++ad_connect rx_fir_decimator/active decim_slice/Dout
++
++ad_connect axi_ad9361/l_clk tx_fir_interpolator/aclk
++
++ad_connect axi_ad9361/dac_enable_i0 tx_fir_interpolator/dac_enable_0
++ad_connect axi_ad9361/dac_valid_i0 tx_fir_interpolator/dac_valid_0
++ad_connect axi_ad9361/dac_data_i0 tx_fir_interpolator/data_out_0
++ad_connect axi_ad9361/dac_enable_q0 tx_fir_interpolator/dac_enable_1
++ad_connect axi_ad9361/dac_valid_q0 tx_fir_interpolator/dac_valid_1
++ad_connect axi_ad9361/dac_data_q0 tx_fir_interpolator/data_out_1
++
++ad_connect  axi_ad9361/l_clk tx_upack/clk
++ad_connect  axi_ad9361/rst tx_upack/reset
++
++ad_connect  tx_upack/fifo_rd_data_0  tx_fir_interpolator/data_in_0
++ad_connect  tx_upack/enable_0  tx_fir_interpolator/enable_out_0
++ad_connect  tx_upack/fifo_rd_data_1  tx_fir_interpolator/data_in_1
++ad_connect  tx_upack/enable_1  tx_fir_interpolator/enable_out_1
++
++ad_connect axi_ad9361/dac_enable_i1 tx_upack/enable_2
++ad_connect axi_ad9361/dac_data_i1 tx_upack/fifo_rd_data_2
++ad_connect axi_ad9361/dac_enable_q1 tx_upack/enable_3
++ad_connect axi_ad9361/dac_data_q1 tx_upack/fifo_rd_data_3
++
++ad_connect tx_upack/s_axis  axi_ad9361_dac_dma/m_axis
++
++ad_ip_instance ilvector_logic logic_or [list \
++  C_OPERATION {or} \
++  C_SIZE 1]
++
++ad_connect  logic_or/Op1  tx_fir_interpolator/valid_out_0
++ad_connect  logic_or/Op2  axi_ad9361/dac_valid_i1
++ad_connect  logic_or/Res  tx_upack/fifo_rd_en
++ad_connect  tx_upack/fifo_rd_underflow axi_ad9361/dac_dunf
++
++ad_connect axi_ad9361/up_dac_gpio_out interp_slice/Din
++ad_connect  tx_fir_interpolator/active interp_slice/Dout
++
++ad_connect  axi_ad9361/l_clk axi_ad9361_adc_dma/fifo_wr_clk
++ad_connect  axi_ad9361/l_clk axi_ad9361_dac_dma/m_axis_aclk
++ad_connect  cpack/fifo_wr_overflow axi_ad9361/adc_dovf
++
++# External TDD
++set TDD_CHANNEL_CNT 3
++set TDD_DEFAULT_POL 0b110
++set TDD_REG_WIDTH 32
++set TDD_BURST_WIDTH 32
++set TDD_SYNC_WIDTH 0
++set TDD_SYNC_INT 0
++set TDD_SYNC_EXT 1
++set TDD_SYNC_EXT_CDC 1
++ad_tdd_gen_create axi_tdd_0 $TDD_CHANNEL_CNT \
++                            $TDD_DEFAULT_POL \
++                            $TDD_REG_WIDTH \
++                            $TDD_BURST_WIDTH \
++                            $TDD_SYNC_WIDTH \
++                            $TDD_SYNC_INT \
++                            $TDD_SYNC_EXT \
++                            $TDD_SYNC_EXT_CDC
++
++ad_ip_instance ilvector_logic logic_inv [list \
++  C_OPERATION {not} \
++  C_SIZE 1]
++
++ad_connect logic_inv/Op1  axi_ad9361/rst
++ad_connect logic_inv/Res  axi_tdd_0/resetn
++ad_connect axi_ad9361/l_clk axi_tdd_0/clk
++ad_connect axi_tdd_0/sync_in tdd_ext_sync
++ad_connect axi_tdd_0/tdd_channel_0 txdata_o
++ad_connect axi_tdd_0/tdd_channel_1 axi_ad9361_adc_dma/sync
++ad_connect axi_tdd_0/tdd_channel_2 axi_ad9361_dac_dma/sync
++
++# interconnects
++# The order sets the interconnect master ports (M00..M04); it matches the
++# original ANTSDR design.
++
++ad_cpu_interconnect 0x79020000 axi_ad9361
++ad_cpu_interconnect 0x7C400000 axi_ad9361_adc_dma
++ad_cpu_interconnect 0x7C420000 axi_ad9361_dac_dma
++ad_cpu_interconnect 0x7C440000 axi_tdd_0
++ad_cpu_interconnect 0x43C00000 axi_vcxo_ctrl
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP1 {1}
++ad_connect sys_cpu_clk sys_ps7/S_AXI_HP1_ACLK
++ad_connect axi_ad9361_adc_dma/m_dest_axi sys_ps7/S_AXI_HP1
++
++# The DMAs see the whole 512 MiB of DDR.
++
++create_bd_addr_seg -range 0x20000000 -offset 0x00000000 \
++                    [get_bd_addr_spaces axi_ad9361_adc_dma/m_dest_axi] \
++                    [get_bd_addr_segs sys_ps7/S_AXI_HP1/HP1_DDR_LOWOCM] \
++                    SEG_sys_ps7_HP1_DDR_LOWOCM
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP2 {1}
++ad_connect sys_cpu_clk sys_ps7/S_AXI_HP2_ACLK
++ad_connect axi_ad9361_dac_dma/m_src_axi sys_ps7/S_AXI_HP2
++
++create_bd_addr_seg -range 0x20000000 -offset 0x00000000 \
++                    [get_bd_addr_spaces axi_ad9361_dac_dma/m_src_axi] \
++                    [get_bd_addr_segs sys_ps7/S_AXI_HP2/HP2_DDR_LOWOCM] \
++                    SEG_sys_ps7_HP2_DDR_LOWOCM
++
++ad_connect sys_cpu_clk axi_ad9361_dac_dma/m_src_axi_aclk
++ad_connect sys_cpu_clk axi_ad9361_adc_dma/m_dest_axi_aclk
++ad_connect sys_cpu_resetn axi_ad9361_adc_dma/m_dest_axi_aresetn
++ad_connect sys_cpu_resetn axi_ad9361_dac_dma/m_src_axi_aresetn
++
++# interrupts
++
++ad_cpu_interrupt ps-13 mb-13 axi_ad9361_adc_dma/irq
++ad_cpu_interrupt ps-12 mb-12 axi_ad9361_dac_dma/irq
+diff --git a/projects/e200/system_constr.xdc b/projects/e200/system_constr.xdc
+new file mode 100644
+index 0000000..10d1957
+--- /dev/null
++++ b/projects/e200/system_constr.xdc
+@@ -0,0 +1,130 @@
++###############################################################################
++## Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E200 (e200) constraints. Pin assignments from the original ANTSDR
++# project; timing constraints as in projects/pluto.
++#
++# UNVERIFIED: no working bitstream of this board was available to check
++# the pin list against.
++
++# ad9361
++set_property  -dict {PACKAGE_PIN  N20  IOSTANDARD LVCMOS18} [get_ports rx_clk_in]
++set_property  -dict {PACKAGE_PIN  Y16  IOSTANDARD LVCMOS18} [get_ports rx_frame_in]
++set_property  -dict {PACKAGE_PIN  Y19  IOSTANDARD LVCMOS18} [get_ports rx_data_in[0]]
++set_property  -dict {PACKAGE_PIN  Y18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[1]]
++set_property  -dict {PACKAGE_PIN  V18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[2]]
++set_property  -dict {PACKAGE_PIN  V17  IOSTANDARD LVCMOS18} [get_ports rx_data_in[3]]
++set_property  -dict {PACKAGE_PIN  W19  IOSTANDARD LVCMOS18} [get_ports rx_data_in[4]]
++set_property  -dict {PACKAGE_PIN  W18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[5]]
++set_property  -dict {PACKAGE_PIN  R17  IOSTANDARD LVCMOS18} [get_ports rx_data_in[6]]
++set_property  -dict {PACKAGE_PIN  R16  IOSTANDARD LVCMOS18} [get_ports rx_data_in[7]]
++set_property  -dict {PACKAGE_PIN  W20  IOSTANDARD LVCMOS18} [get_ports rx_data_in[8]]
++set_property  -dict {PACKAGE_PIN  V20  IOSTANDARD LVCMOS18} [get_ports rx_data_in[9]]
++set_property  -dict {PACKAGE_PIN  Y14  IOSTANDARD LVCMOS18} [get_ports rx_data_in[10]]
++set_property  -dict {PACKAGE_PIN  W14  IOSTANDARD LVCMOS18} [get_ports rx_data_in[11]]
++
++set_property  -dict {PACKAGE_PIN  N18  IOSTANDARD LVCMOS18} [get_ports tx_clk_out]
++set_property  -dict {PACKAGE_PIN  V16  IOSTANDARD LVCMOS18} [get_ports tx_frame_out]
++set_property  -dict {PACKAGE_PIN  U17  IOSTANDARD LVCMOS18} [get_ports tx_data_out[0]]
++set_property  -dict {PACKAGE_PIN  T16  IOSTANDARD LVCMOS18} [get_ports tx_data_out[1]]
++set_property  -dict {PACKAGE_PIN  U19  IOSTANDARD LVCMOS18} [get_ports tx_data_out[2]]
++set_property  -dict {PACKAGE_PIN  U18  IOSTANDARD LVCMOS18} [get_ports tx_data_out[3]]
++set_property  -dict {PACKAGE_PIN  U15  IOSTANDARD LVCMOS18} [get_ports tx_data_out[4]]
++set_property  -dict {PACKAGE_PIN  U14  IOSTANDARD LVCMOS18} [get_ports tx_data_out[5]]
++set_property  -dict {PACKAGE_PIN  W13  IOSTANDARD LVCMOS18} [get_ports tx_data_out[6]]
++set_property  -dict {PACKAGE_PIN  V12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[7]]
++set_property  -dict {PACKAGE_PIN  U12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[8]]
++set_property  -dict {PACKAGE_PIN  T12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[9]]
++set_property  -dict {PACKAGE_PIN  W15  IOSTANDARD LVCMOS18} [get_ports tx_data_out[10]]
++set_property  -dict {PACKAGE_PIN  V15  IOSTANDARD LVCMOS18} [get_ports tx_data_out[11]]
++
++set_property  -dict {PACKAGE_PIN  T10  IOSTANDARD LVCMOS18} [get_ports gpio_status[0]]
++set_property  -dict {PACKAGE_PIN  J15  IOSTANDARD LVCMOS18} [get_ports gpio_status[1]]
++set_property  -dict {PACKAGE_PIN  J16  IOSTANDARD LVCMOS18} [get_ports gpio_status[2]]
++set_property  -dict {PACKAGE_PIN  R14  IOSTANDARD LVCMOS18} [get_ports gpio_status[3]]
++set_property  -dict {PACKAGE_PIN  P15  IOSTANDARD LVCMOS18} [get_ports gpio_status[4]]
++set_property  -dict {PACKAGE_PIN  P14  IOSTANDARD LVCMOS18} [get_ports gpio_status[5]]
++set_property  -dict {PACKAGE_PIN  K16  IOSTANDARD LVCMOS18} [get_ports gpio_status[6]]
++set_property  -dict {PACKAGE_PIN  T15  IOSTANDARD LVCMOS18} [get_ports gpio_status[7]]
++
++set_property  -dict {PACKAGE_PIN  U13  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[0]]
++set_property  -dict {PACKAGE_PIN  T14  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[1]]
++set_property  -dict {PACKAGE_PIN  V13  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[2]]
++set_property  -dict {PACKAGE_PIN  T11  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[3]]
++
++set_property  -dict {PACKAGE_PIN  P16  IOSTANDARD LVCMOS18} [get_ports gpio_en_agc]
++set_property  -dict {PACKAGE_PIN  T17  IOSTANDARD LVCMOS18} [get_ports gpio_resetb]
++
++set_property  -dict {PACKAGE_PIN  R18  IOSTANDARD LVCMOS18} [get_ports enable]
++set_property  -dict {PACKAGE_PIN  N17  IOSTANDARD LVCMOS18} [get_ports txnrx]
++
++set_property  -dict {PACKAGE_PIN  T20  IOSTANDARD LVCMOS18 PULLTYPE PULLUP} [get_ports spi_csn]
++set_property  -dict {PACKAGE_PIN  R19  IOSTANDARD LVCMOS18} [get_ports spi_clk]
++set_property  -dict {PACKAGE_PIN  P18  IOSTANDARD LVCMOS18} [get_ports spi_mosi]
++set_property  -dict {PACKAGE_PIN  T19  IOSTANDARD LVCMOS18} [get_ports spi_miso]
++
++# ethernet PHY
++set_property  -dict {PACKAGE_PIN  H16  IOSTANDARD LVCMOS18} [get_ports RGMII_rxc]
++set_property  -dict {PACKAGE_PIN  G17  IOSTANDARD LVCMOS18} [get_ports RGMII_rx_ctl]
++set_property  -dict {PACKAGE_PIN  F16  IOSTANDARD LVCMOS18} [get_ports RGMII_rd[0]]
++set_property  -dict {PACKAGE_PIN  E17  IOSTANDARD LVCMOS18} [get_ports RGMII_rd[1]]
++set_property  -dict {PACKAGE_PIN  E19  IOSTANDARD LVCMOS18} [get_ports RGMII_rd[2]]
++set_property  -dict {PACKAGE_PIN  E18  IOSTANDARD LVCMOS18} [get_ports RGMII_rd[3]]
++set_property  -dict {PACKAGE_PIN  D18  IOSTANDARD LVCMOS18} [get_ports RGMII_txc]
++set_property  -dict {PACKAGE_PIN  F20  IOSTANDARD LVCMOS18} [get_ports RGMII_tx_ctl]
++set_property  -dict {PACKAGE_PIN  F19  IOSTANDARD LVCMOS18} [get_ports RGMII_td[0]]
++set_property  -dict {PACKAGE_PIN  D20  IOSTANDARD LVCMOS18} [get_ports RGMII_td[1]]
++set_property  -dict {PACKAGE_PIN  D19  IOSTANDARD LVCMOS18} [get_ports RGMII_td[2]]
++set_property  -dict {PACKAGE_PIN  C20  IOSTANDARD LVCMOS18} [get_ports RGMII_td[3]]
++set_property  -dict {PACKAGE_PIN  B20  IOSTANDARD LVCMOS18} [get_ports MDIO_PHY_mdc]
++set_property  -dict {PACKAGE_PIN  A20  IOSTANDARD LVCMOS18} [get_ports MDIO_PHY_mdio_io]
++set_property  -dict {PACKAGE_PIN  B19  IOSTANDARD LVCMOS18} [get_ports eth_rst_n]
++
++# VCXO, reference inputs and VCXO tuning DAC
++set_property  -dict {PACKAGE_PIN  K17  IOSTANDARD LVCMOS18} [get_ports CLK_40MHz_FPGA]
++set_property  -dict {PACKAGE_PIN  J18  IOSTANDARD LVCMOS18} [get_ports CLKIN_10MHz]
++set_property  -dict {PACKAGE_PIN  M20  IOSTANDARD LVCMOS18} [get_ports CLKIN_10MHz_REQ]
++set_property  -dict {PACKAGE_PIN  V11  IOSTANDARD LVCMOS33} [get_ports PPS_IN]
++set_property  -dict {PACKAGE_PIN  V6   IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_nSYNC]
++set_property  -dict {PACKAGE_PIN  W6   IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_SCLK]
++set_property  -dict {PACKAGE_PIN  V10  IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_DIN]
++
++# UARTs
++set_property  -dict {PACKAGE_PIN  Y6   IOSTANDARD LVCMOS33} [get_ports emio_uart1_rxd]
++set_property  -dict {PACKAGE_PIN  Y9   IOSTANDARD LVCMOS33} [get_ports emio_uart1_txd]
++
++# RF front-end
++set_property  -dict {PACKAGE_PIN  G15  IOSTANDARD LVCMOS18} [get_ports tx_amp_en]
++
++# GPIOB header (EMIO GPIO 35..40)
++set_property  -dict {PACKAGE_PIN  V5   IOSTANDARD LVCMOS33} [get_ports GPIOB[0]]
++set_property  -dict {PACKAGE_PIN  U7   IOSTANDARD LVCMOS33} [get_ports GPIOB[1]]
++set_property  -dict {PACKAGE_PIN  V7   IOSTANDARD LVCMOS33} [get_ports GPIOB[2]]
++set_property  -dict {PACKAGE_PIN  T9   IOSTANDARD LVCMOS33} [get_ports GPIOB[3]]
++set_property  -dict {PACKAGE_PIN  U10  IOSTANDARD LVCMOS33} [get_ports GPIOB[4]]
++set_property  -dict {PACKAGE_PIN  Y7   IOSTANDARD LVCMOS33} [get_ports GPIOB[5]]
++
++
++# clocks
++
++create_clock -name rx_clk -period  16.27 [get_ports rx_clk_in]
++
++create_clock -name clk_fpga_0 -period 10 [get_pins "i_system_wrapper/system_i/sys_ps7/inst/PS7_i/FCLKCLK[0]"]
++create_clock -name clk_fpga_1 -period  5 [get_pins "i_system_wrapper/system_i/sys_ps7/inst/PS7_i/FCLKCLK[1]"]
++
++create_clock -name spi0_clk      -period 40   [get_pins -hier */EMIOSPI0SCLKO]
++
++set_input_jitter clk_fpga_0 0.3
++set_input_jitter clk_fpga_1 0.15
++
++# RGMII receive clock from the PHY (125 MHz), as in the original project
++create_clock -period 8.000 [get_ports RGMII_rxc]
++
++# CLK_40MHz_FPGA (VCXO, 40 MHz) feeds the PLL inside axi_vcxo_ctrl. The
++# original project has no clock constraint for it, so that logic is not timed;
++# this is kept as is. See projects/ant/README.md before adding one.
++
++set_false_path -from [get_pins {i_system_wrapper/system_i/axi_ad9361/inst/i_rx/i_up_adc_common/up_adc_gpio_out_int_reg[0]/C}]
++set_false_path -from [get_pins {i_system_wrapper/system_i/axi_ad9361/inst/i_tx/i_up_dac_common/up_dac_gpio_out_int_reg[0]/C}]
+diff --git a/projects/e200/system_project.tcl b/projects/e200/system_project.tcl
+new file mode 100644
+index 0000000..04b1047
+--- /dev/null
++++ b/projects/e200/system_project.tcl
+@@ -0,0 +1,23 @@
++###############################################################################
++## Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E200 (e200): Zynq-7020 + AD9361, derived from projects/pluto.
++
++source ../../scripts/adi_env.tcl
++source $ad_hdl_dir/projects/scripts/adi_project_xilinx.tcl
++source $ad_hdl_dir/projects/scripts/adi_board.tcl
++
++adi_project_create e200 0 {} "xc7z020clg400-2"
++
++adi_project_files e200 [list \
++  "system_top.v" \
++  "system_constr.xdc" \
++  "$ad_hdl_dir/library/common/ad_iobuf.v"]
++
++# As in the original ANTSDR project: the PS7 IP's own constraint file is not
++# used. The MIO/DDR pins are dedicated PS pins and are configured by the FSBL.
++set_property is_enabled false [get_files  *system_sys_ps7_0.xdc]
++adi_project_run e200
++source $ad_hdl_dir/library/axi_ad9361/axi_ad9361_delay.tcl
+diff --git a/projects/e200/system_top.v b/projects/e200/system_top.v
+new file mode 100644
+index 0000000..bb21022
+--- /dev/null
++++ b/projects/e200/system_top.v
+@@ -0,0 +1,232 @@
++// ***************************************************************************
++// ***************************************************************************
++// Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++//
++// In this HDL repository, there are many different and unique modules, consisting
++// of various HDL (Verilog or VHDL) components. The individual modules are
++// developed independently, and may be accompanied by separate and unique license
++// terms.
++//
++// The user should read each of these license terms, and understand the
++// freedoms and responsibilities that he or she has by using this source/core.
++//
++// This core is distributed in the hope that it will be useful, but WITHOUT ANY
++// WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
++// A PARTICULAR PURPOSE.
++//
++// Redistribution and use of source or resulting binaries, with or without modification
++// of this file, are permitted under one of the following two license terms:
++//
++//   1. The GNU General Public License version 2 as published by the
++//      Free Software Foundation, which can be found in the top level directory
++//      of this repository (LICENSE_GPL2), and also online at:
++//      <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>
++//
++// OR
++//
++//   2. An ADI specific BSD license, which can be found in the top level directory
++//      of this repository (LICENSE_ADIBSD), and also on-line at:
++//      https://github.com/analogdevicesinc/hdl/blob/main/LICENSE_ADIBSD
++//      This will allow to generate bit files and not release the source code,
++//      as long as it attaches to an ADI device.
++//
++// ***************************************************************************
++// ***************************************************************************
++
++
++// ANTSDR E200 (e200) top level, derived from projects/pluto.
++//
++// EMIO GPIO map (Linux gpio number = 54 + bit):
++//   [13: 0]  AD9361 resetb, en_agc, ctl[3:0], status[7:0] (as on pluto)
++//   [16:14]  loopback; 15 = up_enable, 16 = up_txnrx (as on pluto)
++//   [40:35]  GPIOB[5:0] header, bidirectional
++//   others   unused, read as 0
++//
++// The PHY reset (eth_rst_n) is held released. The original design drove it
++// both from EMIO GPIO 14 and from a constant 1; see projects/e200/README.md.
++
++`timescale 1ns/100ps
++
++module system_top (
++
++  inout   [14:0]  ddr_addr,
++  inout   [ 2:0]  ddr_ba,
++  inout           ddr_cas_n,
++  inout           ddr_ck_n,
++  inout           ddr_ck_p,
++  inout           ddr_cke,
++  inout           ddr_cs_n,
++  inout   [ 1:0]  ddr_dm,
++  inout   [15:0]  ddr_dq,
++  inout   [ 1:0]  ddr_dqs_n,
++  inout   [ 1:0]  ddr_dqs_p,
++  inout           ddr_odt,
++  inout           ddr_ras_n,
++  inout           ddr_reset_n,
++  inout           ddr_we_n,
++
++  inout           fixed_io_ddr_vrn,
++  inout           fixed_io_ddr_vrp,
++  inout   [53:0]  fixed_io_mio,
++  inout           fixed_io_ps_clk,
++  inout           fixed_io_ps_porb,
++  inout           fixed_io_ps_srstb,
++
++  // ethernet PHY (RGMII through gmii_to_rgmii)
++  output          MDIO_PHY_mdc,
++  inout           MDIO_PHY_mdio_io,
++  input   [ 3:0]  RGMII_rd,
++  input           RGMII_rx_ctl,
++  input           RGMII_rxc,
++  output  [ 3:0]  RGMII_td,
++  output          RGMII_tx_ctl,
++  output          RGMII_txc,
++  output          eth_rst_n,
++
++  // console UART (PS UART1 over EMIO)
++  input           emio_uart1_rxd,
++  output          emio_uart1_txd,
++
++  input           rx_clk_in,
++  input           rx_frame_in,
++  input   [11:0]  rx_data_in,
++  output          tx_clk_out,
++  output          tx_frame_out,
++  output  [11:0]  tx_data_out,
++
++  output          enable,
++  output          txnrx,
++
++  inout           gpio_resetb,
++  inout           gpio_en_agc,
++  inout   [ 3:0]  gpio_ctl,
++  inout   [ 7:0]  gpio_status,
++
++  output          spi_csn,
++  output          spi_clk,
++  output          spi_mosi,
++  input           spi_miso,
++
++  // 40 MHz VCXO
++  input           CLK_40MHz_FPGA,
++  // external reference: 10 MHz or PPS, selected by software
++  input           PPS_IN,
++  input           CLKIN_10MHz,
++  output          CLKIN_10MHz_REQ,
++
++  // VCXO tuning DAC
++  output          CLK_40M_DAC_nSYNC,
++  output          CLK_40M_DAC_SCLK,
++  output          CLK_40M_DAC_DIN,
++
++  output          tx_amp_en,
++  inout   [ 5:0]  GPIOB
++);
++
++  // internal signals
++
++  wire    [63:0]  gpio_i;
++  wire    [63:0]  gpio_o;
++  wire    [63:0]  gpio_t;
++
++  // instantiations
++
++  ad_iobuf #(
++    .DATA_WIDTH(14)
++  ) i_iobuf (
++    .dio_t (gpio_t[13:0]),
++    .dio_i (gpio_o[13:0]),
++    .dio_o (gpio_i[13:0]),
++    .dio_p ({ gpio_resetb,        // 13:13
++              gpio_en_agc,        // 12:12
++              gpio_ctl,           // 11: 8
++              gpio_status}));     //  7: 0
++
++  assign gpio_i[16:14] = gpio_o[16:14];
++  assign gpio_i[34:17] = 18'd0;
++  assign gpio_i[63:41] = 23'd0;
++
++  ad_iobuf #(
++    .DATA_WIDTH(6)
++  ) i_iobuf_gpiob (
++    .dio_t (gpio_t[40:35]),
++    .dio_i (gpio_o[40:35]),
++    .dio_o (gpio_i[40:35]),
++    .dio_p (GPIOB));
++
++  assign CLKIN_10MHz_REQ = 1'b1;
++  assign eth_rst_n = 1'b1;
++  assign tx_amp_en = 1'b1;
++
++  system_wrapper i_system_wrapper (
++    .CLKIN_10MHz (CLKIN_10MHz),
++    .CLK_40MHz_FPGA (CLK_40MHz_FPGA),
++    .CLK_40M_DAC_DIN (CLK_40M_DAC_DIN),
++    .CLK_40M_DAC_SCLK (CLK_40M_DAC_SCLK),
++    .CLK_40M_DAC_nSYNC (CLK_40M_DAC_nSYNC),
++    .PPS_GPS (1'b0),
++    .PPS_IN (PPS_IN),
++    .PPS_LED (),
++    .PPS_LOCKED (),
++    .REF_10M_LOCKED (),
++    .MDIO_PHY_mdc (MDIO_PHY_mdc),
++    .MDIO_PHY_mdio_io (MDIO_PHY_mdio_io),
++    .RGMII_rd (RGMII_rd),
++    .RGMII_rx_ctl (RGMII_rx_ctl),
++    .RGMII_rxc (RGMII_rxc),
++    .RGMII_td (RGMII_td),
++    .RGMII_tx_ctl (RGMII_tx_ctl),
++    .RGMII_txc (RGMII_txc),
++    .emio_uart1_rxd (emio_uart1_rxd),
++    .emio_uart1_txd (emio_uart1_txd),
++    .ddr_addr (ddr_addr),
++    .ddr_ba (ddr_ba),
++    .ddr_cas_n (ddr_cas_n),
++    .ddr_ck_n (ddr_ck_n),
++    .ddr_ck_p (ddr_ck_p),
++    .ddr_cke (ddr_cke),
++    .ddr_cs_n (ddr_cs_n),
++    .ddr_dm (ddr_dm),
++    .ddr_dq (ddr_dq),
++    .ddr_dqs_n (ddr_dqs_n),
++    .ddr_dqs_p (ddr_dqs_p),
++    .ddr_odt (ddr_odt),
++    .ddr_ras_n (ddr_ras_n),
++    .ddr_reset_n (ddr_reset_n),
++    .ddr_we_n (ddr_we_n),
++    .enable (enable),
++    .fixed_io_ddr_vrn (fixed_io_ddr_vrn),
++    .fixed_io_ddr_vrp (fixed_io_ddr_vrp),
++    .fixed_io_mio (fixed_io_mio),
++    .fixed_io_ps_clk (fixed_io_ps_clk),
++    .fixed_io_ps_porb (fixed_io_ps_porb),
++    .fixed_io_ps_srstb (fixed_io_ps_srstb),
++    .gpio_i (gpio_i),
++    .gpio_o (gpio_o),
++    .gpio_t (gpio_t),
++    .rx_clk_in (rx_clk_in),
++    .rx_data_in (rx_data_in),
++    .rx_frame_in (rx_frame_in),
++
++    .spi0_clk_i (1'b0),
++    .spi0_clk_o (spi_clk),
++    .spi0_csn_0_o (spi_csn),
++    .spi0_csn_1_o (),
++    .spi0_csn_2_o (),
++    .spi0_csn_i (1'b1),
++    .spi0_sdi_i (spi_miso),
++    .spi0_sdo_i (1'b0),
++    .spi0_sdo_o (spi_mosi),
++
++    // no external TDD sync input on this board
++    .tdd_ext_sync (1'b0),
++    .txdata_o (),
++
++    .tx_clk_out (tx_clk_out),
++    .tx_data_out (tx_data_out),
++    .tx_frame_out (tx_frame_out),
++    .txnrx (txnrx),
++    .up_enable (gpio_o[15]),
++    .up_txnrx (gpio_o[16]));
++
++endmodule
+diff --git a/projects/e310v2/Makefile b/projects/e310v2/Makefile
+new file mode 100644
+index 0000000..423c582
+--- /dev/null
++++ b/projects/e310v2/Makefile
+@@ -0,0 +1,25 @@
++####################################################################################
++## Copyright (c) 2018 - 2023 Analog Devices, Inc.
++### SPDX short identifier: BSD-1-Clause
++## ANTSDR E310 v2 (e310v2): derived from projects/pluto.
++####################################################################################
++
++PROJECT_NAME := e310v2
++
++M_DEPS += ../common/xilinx/adi_fir_filter_constr.xdc
++M_DEPS += ../common/xilinx/adi_fir_filter_bd.tcl
++M_DEPS += ../../library/util_cdc/sync_bits.v
++M_DEPS += ../../library/common/util_pulse_gen.v
++M_DEPS += ../../library/common/ad_iobuf.v
++M_DEPS += ../../library/common/ad_bus_mux.v
++M_DEPS += ../../library/axi_tdd/scripts/axi_tdd.tcl
++M_DEPS += ../../library/axi_ad9361/axi_ad9361_delay.tcl
++
++LIB_DEPS += axi_ad9361
++LIB_DEPS += axi_dmac
++LIB_DEPS += axi_tdd
++LIB_DEPS += axi_vcxo_ctrl
++LIB_DEPS += util_pack/util_cpack2
++LIB_DEPS += util_pack/util_upack2
++
++include ../scripts/project-xilinx.mk
+diff --git a/projects/e310v2/README.md b/projects/e310v2/README.md
+new file mode 100644
+index 0000000..c634c03
+--- /dev/null
++++ b/projects/e310v2/README.md
+@@ -0,0 +1,41 @@
++# ANTSDR E310 v2 (e310v2) HDL Project
++
++MicroPhase ANTSDR E310 v2: Zynq-7020 (`xc7z020clg400-2`) + AD9361, 1 GiB
++DDR3 (32-bit), Gigabit Ethernet through a PL RGMII bridge (GEM0 over EMIO +
++`gmii_to_rgmii`), QSPI, SD card, USB OTG, console on UART1 (MIO 12..13),
++GPS module on UART0 over EMIO, VCXO tuning DAC AD5660.
++
++Ported from MicroPhase's ANTSDR firmware (plutosdr-fw v0.39). Built on
++`projects/pluto`; see `projects/ant/README.md` for the parts all ANTSDR
++projects share (axi_vcxo_ctrl, TDD/DMA wiring, CLK_40MHz_FPGA constraint).
++
++```
++cd projects/e310v2
++make
++```
++
++UNVERIFIED: no e310v2 hardware and no e310v2 reference bitstream were
++available for this port.
++
++## Changes against the original e310v2 top level
++
++- The 29-bit I/O buffer on EMIO GPIO 35..63 drove an undeclared net
++  (`GPIOB`) with no pins; it is removed and those GPIOs read as 0.
++- `CLKIN_10MHz_REQ` was assigned but was not a port; removed.
++- EMIO GPIO 14..16 read back their outputs, as on pluto and ant.
++- The unused pluto PL_GPIO/phaser logic (undeclared nets) is removed.
++
++## Timing constraints
++
++The timing block is the one of this release's pluto project (false paths
++on the two AD9361 GPIO output registers only). The original e310v2
++constraint file instead cut every path between `clk_fpga_0` and `rx_clk`:
++
++```
++set_false_path -from [get_clocks clk_fpga_0] -to [get_clocks rx_clk]
++set_false_path -from [get_clocks rx_clk] -to [get_clocks clk_fpga_0]
++```
++
++Those two lines also override the clock-domain-crossing constraints of the
++ADI cores, so they are not used here. Add them only if the build fails
++timing on paths between these two clocks.
+diff --git a/projects/e310v2/system_bd.tcl b/projects/e310v2/system_bd.tcl
+new file mode 100644
+index 0000000..1602f90
+--- /dev/null
++++ b/projects/e310v2/system_bd.tcl
+@@ -0,0 +1,425 @@
++###############################################################################
++## Copyright (C) 2014-2025 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E310 v2 (e310v2) block design.
++#
++# Derived from projects/pluto. Board-specific changes:
++#  - Zynq-7020 (clg400), 32-bit DDR3 (1 GiB), both MIO banks at 3.3 V
++#  - GEM0 over EMIO, RGMII and MDIO through gmii_to_rgmii in the PL
++#  - UART1 console on MIO 12..13, UART0 on EMIO for the GPS module (uart_gps),
++#    SD0, I2C0, QSPI, USB0 (reset on MIO 47)
++#  - 64 EMIO GPIOs
++#  - axi_vcxo_ctrl at 0x43c00000 (DAC: AD5660)
++#  - no axi_quad_spi and no axi_iic
++#
++# UNVERIFIED: unlike ant, no working e310v2 bitstream was available to check
++# this design against.
++
++# create board design
++source $ad_hdl_dir/projects/common/xilinx/adi_fir_filter_bd.tcl
++source $ad_hdl_dir/library/axi_tdd/scripts/axi_tdd.tcl
++
++# default ports
++
++create_bd_intf_port -mode Master -vlnv xilinx.com:interface:ddrx_rtl:1.0 ddr
++create_bd_intf_port -mode Master -vlnv xilinx.com:display_processing_system7:fixedio_rtl:1.0 fixed_io
++create_bd_intf_port -mode Master -vlnv xilinx.com:interface:mdio_rtl:1.0 MDIO_PHY
++create_bd_intf_port -mode Master -vlnv xilinx.com:interface:rgmii_rtl:1.0 RGMII
++create_bd_intf_port -mode Master -vlnv xilinx.com:interface:uart_rtl:1.0 uart_gps
++
++create_bd_port -dir O spi0_csn_2_o
++create_bd_port -dir O spi0_csn_1_o
++create_bd_port -dir O spi0_csn_0_o
++create_bd_port -dir I spi0_csn_i
++create_bd_port -dir I spi0_clk_i
++create_bd_port -dir O spi0_clk_o
++create_bd_port -dir I spi0_sdo_i
++create_bd_port -dir O spi0_sdo_o
++create_bd_port -dir I spi0_sdi_i
++
++create_bd_port -dir I -from 63 -to 0 gpio_i
++create_bd_port -dir O -from 63 -to 0 gpio_o
++create_bd_port -dir O -from 63 -to 0 gpio_t
++
++create_bd_port -dir O txdata_o
++create_bd_port -dir I tdd_ext_sync
++
++# VCXO / reference clock ports
++
++create_bd_port -dir I CLK_40MHz_FPGA
++create_bd_port -dir I CLKIN_10MHz
++create_bd_port -dir I PPS_IN
++create_bd_port -dir I PPS_GPS
++create_bd_port -dir O CLK_40M_DAC_nSYNC
++create_bd_port -dir O CLK_40M_DAC_SCLK
++create_bd_port -dir O CLK_40M_DAC_DIN
++create_bd_port -dir O PPS_LED
++create_bd_port -dir O PPS_LOCKED
++create_bd_port -dir O REF_10M_LOCKED
++
++# instance: sys_ps7
++
++ad_ip_instance processing_system7 sys_ps7
++
++# ps7 settings
++# Same parameters, in the same order, as the original ANTSDR design (each
++# assignment is validated by the PS7 IP on its own, so the order matters).
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_PRESET_BANK0_VOLTAGE {LVCMOS 3.3V}
++ad_ip_parameter sys_ps7 CONFIG.PCW_PRESET_BANK1_VOLTAGE {LVCMOS 3.3V}
++ad_ip_parameter sys_ps7 CONFIG.PCW_PACKAGE_NAME clg400
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP1 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP2 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_CLK1_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_RST1_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_CLK2_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_EN_RST2_PORT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ 100.0
++ad_ip_parameter sys_ps7 CONFIG.PCW_FPGA1_PERIPHERAL_FREQMHZ 200.0
++ad_ip_parameter sys_ps7 CONFIG.PCW_FPGA2_PERIPHERAL_FREQMHZ 200.0
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_EMIO_GPIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_EMIO_GPIO_IO 64
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_ENET0_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_GRP_MDIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_ENET0_GRP_MDIO_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI1_PERIPHERAL_ENABLE 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_I2C0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_I2C0_I2C0_IO {MIO 10 .. 11}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART1_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART1_UART1_IO {MIO 12 .. 13}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UART0_UART0_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_I2C1_PERIPHERAL_ENABLE 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_QSPI_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_QSPI_GRP_SINGLE_SS_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SD0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SDIO_PERIPHERAL_FREQMHZ 50
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_SPI0_SPI0_IO EMIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_TTC0_PERIPHERAL_ENABLE 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_FABRIC_INTERRUPT 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_PERIPHERAL_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_MIO_GPIO_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_GPIO_MIO_GPIO_IO MIO
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_RESET_IO {MIO 47}
++ad_ip_parameter sys_ps7 CONFIG.PCW_USB0_RESET_ENABLE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_IRQ_F2P_INTR 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_IRQ_F2P_MODE REVERSE
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_0_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_9_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_10_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_11_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_48_PULLUP {enabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_49_PULLUP {disabled}
++ad_ip_parameter sys_ps7 CONFIG.PCW_MIO_53_PULLUP {enabled}
++
++# DDR3 MT41J256M16 RE-125 x2 (32-bit bus, 1 GiB)
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_PARTNO {MT41J256M16 RE-125}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BUS_WIDTH {32 Bit}
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_USE_INTERNAL_VREF 0
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_WRITE_LEVEL 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_READ_GATE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_TRAIN_DATA_EYE 1
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_DQS_TO_CLK_DELAY_0 0.048
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_DQS_TO_CLK_DELAY_1 0.050
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BOARD_DELAY0 0.241
++ad_ip_parameter sys_ps7 CONFIG.PCW_UIPARAM_DDR_BOARD_DELAY1 0.240
++
++ad_ip_instance ilconcat sys_concat_intc
++ad_ip_parameter sys_concat_intc CONFIG.NUM_PORTS 16
++
++ad_ip_instance proc_sys_reset sys_rstgen
++ad_ip_parameter sys_rstgen CONFIG.C_EXT_RST_WIDTH 1
++
++# system reset/clock definitions
++
++ad_connect  sys_cpu_clk sys_ps7/FCLK_CLK0
++ad_connect  sys_200m_clk sys_ps7/FCLK_CLK1
++ad_connect  sys_cpu_reset sys_rstgen/peripheral_reset
++ad_connect  sys_cpu_resetn sys_rstgen/peripheral_aresetn
++ad_connect  sys_cpu_clk sys_rstgen/slowest_sync_clk
++ad_connect  sys_rstgen/ext_reset_in sys_ps7/FCLK_RESET0_N
++
++# interface connections
++
++ad_connect  ddr sys_ps7/DDR
++ad_connect  gpio_i sys_ps7/GPIO_I
++ad_connect  gpio_o sys_ps7/GPIO_O
++ad_connect  gpio_t sys_ps7/GPIO_T
++ad_connect  fixed_io sys_ps7/FIXED_IO
++
++# GPS UART (PS UART0 over EMIO)
++
++ad_connect  uart_gps sys_ps7/UART_0
++
++# ps7 spi connections
++
++ad_connect  spi0_csn_2_o sys_ps7/SPI0_SS2_O
++ad_connect  spi0_csn_1_o sys_ps7/SPI0_SS1_O
++ad_connect  spi0_csn_0_o sys_ps7/SPI0_SS_O
++ad_connect  spi0_csn_i sys_ps7/SPI0_SS_I
++ad_connect  spi0_clk_i sys_ps7/SPI0_SCLK_I
++ad_connect  spi0_clk_o sys_ps7/SPI0_SCLK_O
++ad_connect  spi0_sdo_i sys_ps7/SPI0_MOSI_I
++ad_connect  spi0_sdo_o sys_ps7/SPI0_MOSI_O
++ad_connect  spi0_sdi_i sys_ps7/SPI0_MISO_I
++
++# interrupts
++
++ad_connect  sys_concat_intc/dout sys_ps7/IRQ_F2P
++ad_connect  sys_concat_intc/In15 GND
++ad_connect  sys_concat_intc/In14 GND
++ad_connect  sys_concat_intc/In13 GND
++ad_connect  sys_concat_intc/In12 GND
++ad_connect  sys_concat_intc/In11 GND
++ad_connect  sys_concat_intc/In10 GND
++ad_connect  sys_concat_intc/In9 GND
++ad_connect  sys_concat_intc/In8 GND
++ad_connect  sys_concat_intc/In7 GND
++ad_connect  sys_concat_intc/In6 GND
++ad_connect  sys_concat_intc/In5 GND
++ad_connect  sys_concat_intc/In4 GND
++ad_connect  sys_concat_intc/In3 GND
++ad_connect  sys_concat_intc/In2 GND
++ad_connect  sys_concat_intc/In1 GND
++ad_connect  sys_concat_intc/In0 GND
++
++# ethernet: GEM0 over EMIO, RGMII in the PL (gmii_to_rgmii)
++
++ad_ip_instance gmii_to_rgmii sys_rgmii
++ad_ip_parameter sys_rgmii CONFIG.SupportLevel Include_Shared_Logic_in_Core
++
++ad_connect  sys_rgmii/tx_reset sys_rstgen/peripheral_reset
++ad_connect  sys_rgmii/rx_reset sys_rstgen/peripheral_reset
++ad_connect  sys_rgmii/clkin sys_ps7/FCLK_CLK1
++ad_connect  sys_ps7/MDIO_ETHERNET_0 sys_rgmii/MDIO_GEM
++ad_connect  sys_ps7/GMII_ETHERNET_0 sys_rgmii/GMII
++ad_connect  sys_rgmii/MDIO_PHY MDIO_PHY
++ad_connect  sys_rgmii/RGMII RGMII
++
++# vcxo control
++
++ad_ip_instance axi_vcxo_ctrl axi_vcxo_ctrl
++ad_ip_parameter axi_vcxo_ctrl CONFIG.DEVICE {AD5660}
++
++ad_connect  CLK_40MHz_FPGA axi_vcxo_ctrl/CLK_40MHz_FPGA
++ad_connect  CLKIN_10MHz axi_vcxo_ctrl/CLKIN_10MHz
++ad_connect  PPS_IN axi_vcxo_ctrl/PPS_IN
++ad_connect  PPS_GPS axi_vcxo_ctrl/PPS_GPS
++ad_connect  CLK_40M_DAC_nSYNC axi_vcxo_ctrl/CLK_40M_DAC_nSYNC
++ad_connect  CLK_40M_DAC_SCLK axi_vcxo_ctrl/CLK_40M_DAC_SCLK
++ad_connect  CLK_40M_DAC_DIN axi_vcxo_ctrl/CLK_40M_DAC_DIN
++ad_connect  PPS_LED axi_vcxo_ctrl/PPS_LED
++ad_connect  PPS_LOCKED axi_vcxo_ctrl/PPS_LOCKED
++ad_connect  REF_10M_LOCKED axi_vcxo_ctrl/REF_10M_LOCKED
++
++# ad9361
++
++create_bd_port -dir I rx_clk_in
++create_bd_port -dir I rx_frame_in
++create_bd_port -dir I -from 11 -to 0 rx_data_in
++
++create_bd_port -dir O tx_clk_out
++create_bd_port -dir O tx_frame_out
++create_bd_port -dir O -from 11 -to 0 tx_data_out
++
++create_bd_port -dir O enable
++create_bd_port -dir O txnrx
++create_bd_port -dir I up_enable
++create_bd_port -dir I up_txnrx
++
++# ad9361 core(s)
++
++ad_ip_instance axi_ad9361 axi_ad9361
++ad_ip_parameter axi_ad9361 CONFIG.ID 0
++ad_ip_parameter axi_ad9361 CONFIG.CMOS_OR_LVDS_N 1
++ad_ip_parameter axi_ad9361 CONFIG.MODE_1R1T 0
++ad_ip_parameter axi_ad9361 CONFIG.ADC_INIT_DELAY 21
++
++ad_ip_instance axi_dmac axi_ad9361_dac_dma
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_TYPE_SRC 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_TYPE_DEST 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.CYCLIC 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.SYNC_TRANSFER_START 1
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.AXI_SLICE_SRC 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.AXI_SLICE_DEST 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_2D_TRANSFER 0
++ad_ip_parameter axi_ad9361_dac_dma CONFIG.DMA_DATA_WIDTH_DEST 64
++
++ad_add_interpolation_filter "tx_fir_interpolator" 8 2 1 {61.44} {7.68} \
++                             "$ad_hdl_dir/library/util_fir_int/coefile_int.coe"
++ad_ip_instance ilslice interp_slice
++ad_ip_instance util_upack2 tx_upack
++
++ad_ip_instance axi_dmac axi_ad9361_adc_dma
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_TYPE_SRC 2
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_TYPE_DEST 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.CYCLIC 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.SYNC_TRANSFER_START 1
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.AXI_SLICE_SRC 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.AXI_SLICE_DEST 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_2D_TRANSFER 0
++ad_ip_parameter axi_ad9361_adc_dma CONFIG.DMA_DATA_WIDTH_SRC 64
++
++ad_add_decimation_filter "rx_fir_decimator" 8 2 1 {61.44} {61.44} \
++                         "$ad_hdl_dir/library/util_fir_int/coefile_int.coe"
++ad_ip_instance ilslice decim_slice
++ad_ip_instance util_cpack2 cpack
++
++# connections
++
++ad_connect  rx_clk_in axi_ad9361/rx_clk_in
++ad_connect  rx_frame_in axi_ad9361/rx_frame_in
++ad_connect  rx_data_in axi_ad9361/rx_data_in
++ad_connect  tx_clk_out axi_ad9361/tx_clk_out
++ad_connect  tx_frame_out axi_ad9361/tx_frame_out
++ad_connect  tx_data_out axi_ad9361/tx_data_out
++ad_connect  enable axi_ad9361/enable
++ad_connect  txnrx axi_ad9361/txnrx
++ad_connect  up_enable axi_ad9361/up_enable
++ad_connect  up_txnrx axi_ad9361/up_txnrx
++
++ad_connect  axi_ad9361/tdd_sync GND
++ad_connect  sys_200m_clk axi_ad9361/delay_clk
++ad_connect  axi_ad9361/l_clk axi_ad9361/clk
++
++ad_connect axi_ad9361/l_clk rx_fir_decimator/aclk
++
++ad_connect axi_ad9361/adc_valid_i0 rx_fir_decimator/valid_in_0
++ad_connect axi_ad9361/adc_enable_i0 rx_fir_decimator/enable_in_0
++ad_connect axi_ad9361/adc_data_i0 rx_fir_decimator/data_in_0
++ad_connect axi_ad9361/adc_valid_q0 rx_fir_decimator/valid_in_1
++ad_connect axi_ad9361/adc_enable_q0 rx_fir_decimator/enable_in_1
++ad_connect axi_ad9361/adc_data_q0 rx_fir_decimator/data_in_1
++
++ad_connect axi_ad9361/l_clk cpack/clk
++ad_connect axi_ad9361/rst cpack/reset
++
++ad_connect axi_ad9361/adc_enable_i1 cpack/enable_2
++ad_connect axi_ad9361/adc_data_i1 cpack/fifo_wr_data_2
++ad_connect axi_ad9361/adc_enable_q1 cpack/enable_3
++ad_connect axi_ad9361/adc_data_q1 cpack/fifo_wr_data_3
++
++ad_connect cpack/enable_0 rx_fir_decimator/enable_out_0
++ad_connect cpack/enable_1 rx_fir_decimator/enable_out_1
++ad_connect cpack/fifo_wr_data_0 rx_fir_decimator/data_out_0
++ad_connect cpack/fifo_wr_data_1 rx_fir_decimator/data_out_1
++ad_connect rx_fir_decimator/valid_out_0 cpack/fifo_wr_en
++
++ad_connect axi_ad9361_adc_dma/fifo_wr cpack/packed_fifo_wr
++ad_connect axi_ad9361/up_adc_gpio_out decim_slice/Din
++ad_connect rx_fir_decimator/active decim_slice/Dout
++
++ad_connect axi_ad9361/l_clk tx_fir_interpolator/aclk
++
++ad_connect axi_ad9361/dac_enable_i0 tx_fir_interpolator/dac_enable_0
++ad_connect axi_ad9361/dac_valid_i0 tx_fir_interpolator/dac_valid_0
++ad_connect axi_ad9361/dac_data_i0 tx_fir_interpolator/data_out_0
++ad_connect axi_ad9361/dac_enable_q0 tx_fir_interpolator/dac_enable_1
++ad_connect axi_ad9361/dac_valid_q0 tx_fir_interpolator/dac_valid_1
++ad_connect axi_ad9361/dac_data_q0 tx_fir_interpolator/data_out_1
++
++ad_connect  axi_ad9361/l_clk tx_upack/clk
++ad_connect  axi_ad9361/rst tx_upack/reset
++
++ad_connect  tx_upack/fifo_rd_data_0  tx_fir_interpolator/data_in_0
++ad_connect  tx_upack/enable_0  tx_fir_interpolator/enable_out_0
++ad_connect  tx_upack/fifo_rd_data_1  tx_fir_interpolator/data_in_1
++ad_connect  tx_upack/enable_1  tx_fir_interpolator/enable_out_1
++
++ad_connect axi_ad9361/dac_enable_i1 tx_upack/enable_2
++ad_connect axi_ad9361/dac_data_i1 tx_upack/fifo_rd_data_2
++ad_connect axi_ad9361/dac_enable_q1 tx_upack/enable_3
++ad_connect axi_ad9361/dac_data_q1 tx_upack/fifo_rd_data_3
++
++ad_connect tx_upack/s_axis  axi_ad9361_dac_dma/m_axis
++
++ad_ip_instance ilvector_logic logic_or [list \
++  C_OPERATION {or} \
++  C_SIZE 1]
++
++ad_connect  logic_or/Op1  tx_fir_interpolator/valid_out_0
++ad_connect  logic_or/Op2  axi_ad9361/dac_valid_i1
++ad_connect  logic_or/Res  tx_upack/fifo_rd_en
++ad_connect  tx_upack/fifo_rd_underflow axi_ad9361/dac_dunf
++
++ad_connect axi_ad9361/up_dac_gpio_out interp_slice/Din
++ad_connect  tx_fir_interpolator/active interp_slice/Dout
++
++ad_connect  axi_ad9361/l_clk axi_ad9361_adc_dma/fifo_wr_clk
++ad_connect  axi_ad9361/l_clk axi_ad9361_dac_dma/m_axis_aclk
++ad_connect  cpack/fifo_wr_overflow axi_ad9361/adc_dovf
++
++# External TDD
++set TDD_CHANNEL_CNT 3
++set TDD_DEFAULT_POL 0b110
++set TDD_REG_WIDTH 32
++set TDD_BURST_WIDTH 32
++set TDD_SYNC_WIDTH 0
++set TDD_SYNC_INT 0
++set TDD_SYNC_EXT 1
++set TDD_SYNC_EXT_CDC 1
++ad_tdd_gen_create axi_tdd_0 $TDD_CHANNEL_CNT \
++                            $TDD_DEFAULT_POL \
++                            $TDD_REG_WIDTH \
++                            $TDD_BURST_WIDTH \
++                            $TDD_SYNC_WIDTH \
++                            $TDD_SYNC_INT \
++                            $TDD_SYNC_EXT \
++                            $TDD_SYNC_EXT_CDC
++
++ad_ip_instance ilvector_logic logic_inv [list \
++  C_OPERATION {not} \
++  C_SIZE 1]
++
++ad_connect logic_inv/Op1  axi_ad9361/rst
++ad_connect logic_inv/Res  axi_tdd_0/resetn
++ad_connect axi_ad9361/l_clk axi_tdd_0/clk
++ad_connect axi_tdd_0/sync_in tdd_ext_sync
++ad_connect axi_tdd_0/tdd_channel_0 txdata_o
++ad_connect axi_tdd_0/tdd_channel_1 axi_ad9361_adc_dma/sync
++ad_connect axi_tdd_0/tdd_channel_2 axi_ad9361_dac_dma/sync
++
++# interconnects
++# The order sets the interconnect master ports (M00..M04); it matches the
++# original ANTSDR design.
++
++ad_cpu_interconnect 0x79020000 axi_ad9361
++ad_cpu_interconnect 0x7C400000 axi_ad9361_adc_dma
++ad_cpu_interconnect 0x7C420000 axi_ad9361_dac_dma
++ad_cpu_interconnect 0x7C440000 axi_tdd_0
++ad_cpu_interconnect 0x43C00000 axi_vcxo_ctrl
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP1 {1}
++ad_connect sys_cpu_clk sys_ps7/S_AXI_HP1_ACLK
++ad_connect axi_ad9361_adc_dma/m_dest_axi sys_ps7/S_AXI_HP1
++
++# The DMAs see the whole 1 GiB of DDR.
++
++create_bd_addr_seg -range 0x40000000 -offset 0x00000000 \
++                    [get_bd_addr_spaces axi_ad9361_adc_dma/m_dest_axi] \
++                    [get_bd_addr_segs sys_ps7/S_AXI_HP1/HP1_DDR_LOWOCM] \
++                    SEG_sys_ps7_HP1_DDR_LOWOCM
++
++ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP2 {1}
++ad_connect sys_cpu_clk sys_ps7/S_AXI_HP2_ACLK
++ad_connect axi_ad9361_dac_dma/m_src_axi sys_ps7/S_AXI_HP2
++
++create_bd_addr_seg -range 0x40000000 -offset 0x00000000 \
++                    [get_bd_addr_spaces axi_ad9361_dac_dma/m_src_axi] \
++                    [get_bd_addr_segs sys_ps7/S_AXI_HP2/HP2_DDR_LOWOCM] \
++                    SEG_sys_ps7_HP2_DDR_LOWOCM
++
++ad_connect sys_cpu_clk axi_ad9361_dac_dma/m_src_axi_aclk
++ad_connect sys_cpu_clk axi_ad9361_adc_dma/m_dest_axi_aclk
++ad_connect sys_cpu_resetn axi_ad9361_adc_dma/m_dest_axi_aresetn
++ad_connect sys_cpu_resetn axi_ad9361_dac_dma/m_src_axi_aresetn
++
++# interrupts
++
++ad_cpu_interrupt ps-13 mb-13 axi_ad9361_adc_dma/irq
++ad_cpu_interrupt ps-12 mb-12 axi_ad9361_dac_dma/irq
+diff --git a/projects/e310v2/system_constr.xdc b/projects/e310v2/system_constr.xdc
+new file mode 100644
+index 0000000..8f84ff7
+--- /dev/null
++++ b/projects/e310v2/system_constr.xdc
+@@ -0,0 +1,134 @@
++###############################################################################
++## Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E310 v2 (e310v2) constraints. Pin assignments from the original ANTSDR
++# project; timing constraints as in projects/pluto.
++#
++# UNVERIFIED: no working bitstream of this board was available to check
++# the pin list against.
++
++# ad9361
++set_property  -dict {PACKAGE_PIN  N18  IOSTANDARD LVCMOS18} [get_ports rx_clk_in]
++set_property  -dict {PACKAGE_PIN  N20  IOSTANDARD LVCMOS18} [get_ports rx_frame_in]
++set_property  -dict {PACKAGE_PIN  W15  IOSTANDARD LVCMOS18} [get_ports rx_data_in[0]]
++set_property  -dict {PACKAGE_PIN  V15  IOSTANDARD LVCMOS18} [get_ports rx_data_in[1]]
++set_property  -dict {PACKAGE_PIN  U17  IOSTANDARD LVCMOS18} [get_ports rx_data_in[2]]
++set_property  -dict {PACKAGE_PIN  T16  IOSTANDARD LVCMOS18} [get_ports rx_data_in[3]]
++set_property  -dict {PACKAGE_PIN  V18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[4]]
++set_property  -dict {PACKAGE_PIN  V17  IOSTANDARD LVCMOS18} [get_ports rx_data_in[5]]
++set_property  -dict {PACKAGE_PIN  W20  IOSTANDARD LVCMOS18} [get_ports rx_data_in[6]]
++set_property  -dict {PACKAGE_PIN  V20  IOSTANDARD LVCMOS18} [get_ports rx_data_in[7]]
++set_property  -dict {PACKAGE_PIN  Y19  IOSTANDARD LVCMOS18} [get_ports rx_data_in[8]]
++set_property  -dict {PACKAGE_PIN  Y18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[9]]
++set_property  -dict {PACKAGE_PIN  W19  IOSTANDARD LVCMOS18} [get_ports rx_data_in[10]]
++set_property  -dict {PACKAGE_PIN  W18  IOSTANDARD LVCMOS18} [get_ports rx_data_in[11]]
++
++set_property  -dict {PACKAGE_PIN  Y16  IOSTANDARD LVCMOS18} [get_ports tx_clk_out]
++set_property  -dict {PACKAGE_PIN  W14  IOSTANDARD LVCMOS18} [get_ports tx_frame_out]
++set_property  -dict {PACKAGE_PIN  U12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[0]]
++set_property  -dict {PACKAGE_PIN  T12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[1]]
++set_property  -dict {PACKAGE_PIN  U19  IOSTANDARD LVCMOS18} [get_ports tx_data_out[2]]
++set_property  -dict {PACKAGE_PIN  U18  IOSTANDARD LVCMOS18} [get_ports tx_data_out[3]]
++set_property  -dict {PACKAGE_PIN  W13  IOSTANDARD LVCMOS18} [get_ports tx_data_out[4]]
++set_property  -dict {PACKAGE_PIN  V12  IOSTANDARD LVCMOS18} [get_ports tx_data_out[5]]
++set_property  -dict {PACKAGE_PIN  W16  IOSTANDARD LVCMOS18} [get_ports tx_data_out[6]]
++set_property  -dict {PACKAGE_PIN  V16  IOSTANDARD LVCMOS18} [get_ports tx_data_out[7]]
++set_property  -dict {PACKAGE_PIN  R17  IOSTANDARD LVCMOS18} [get_ports tx_data_out[8]]
++set_property  -dict {PACKAGE_PIN  R16  IOSTANDARD LVCMOS18} [get_ports tx_data_out[9]]
++set_property  -dict {PACKAGE_PIN  U15  IOSTANDARD LVCMOS18} [get_ports tx_data_out[10]]
++set_property  -dict {PACKAGE_PIN  U14  IOSTANDARD LVCMOS18} [get_ports tx_data_out[11]]
++
++set_property  -dict {PACKAGE_PIN  T11  IOSTANDARD LVCMOS18} [get_ports gpio_status[0]]
++set_property  -dict {PACKAGE_PIN  T14  IOSTANDARD LVCMOS18} [get_ports gpio_status[1]]
++set_property  -dict {PACKAGE_PIN  T15  IOSTANDARD LVCMOS18} [get_ports gpio_status[2]]
++set_property  -dict {PACKAGE_PIN  T17  IOSTANDARD LVCMOS18} [get_ports gpio_status[3]]
++set_property  -dict {PACKAGE_PIN  T19  IOSTANDARD LVCMOS18} [get_ports gpio_status[4]]
++set_property  -dict {PACKAGE_PIN  T20  IOSTANDARD LVCMOS18} [get_ports gpio_status[5]]
++set_property  -dict {PACKAGE_PIN  U13  IOSTANDARD LVCMOS18} [get_ports gpio_status[6]]
++set_property  -dict {PACKAGE_PIN  V13  IOSTANDARD LVCMOS18} [get_ports gpio_status[7]]
++
++set_property  -dict {PACKAGE_PIN  T10  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[0]]
++set_property  -dict {PACKAGE_PIN  F17  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[1]]
++set_property  -dict {PACKAGE_PIN  M19  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[2]]
++set_property  -dict {PACKAGE_PIN  M20  IOSTANDARD LVCMOS18} [get_ports gpio_ctl[3]]
++
++set_property  -dict {PACKAGE_PIN  P16  IOSTANDARD LVCMOS18} [get_ports gpio_en_agc]
++set_property  -dict {PACKAGE_PIN  N17  IOSTANDARD LVCMOS18} [get_ports gpio_resetb]
++
++set_property  -dict {PACKAGE_PIN  R18  IOSTANDARD LVCMOS18} [get_ports enable]
++set_property  -dict {PACKAGE_PIN  P14  IOSTANDARD LVCMOS18} [get_ports txnrx]
++
++set_property  -dict {PACKAGE_PIN  P18  IOSTANDARD LVCMOS18 PULLTYPE PULLUP} [get_ports spi_csn]
++set_property  -dict {PACKAGE_PIN  R14  IOSTANDARD LVCMOS18} [get_ports spi_clk]
++set_property  -dict {PACKAGE_PIN  P15  IOSTANDARD LVCMOS18} [get_ports spi_mosi]
++set_property  -dict {PACKAGE_PIN  R19  IOSTANDARD LVCMOS18} [get_ports spi_miso]
++
++# ethernet PHY
++set_property  -dict {PACKAGE_PIN  H16  IOSTANDARD LVCMOS18} [get_ports RGMII_rxc]
++set_property  -dict {PACKAGE_PIN  G17  IOSTANDARD LVCMOS18} [get_ports RGMII_rx_ctl]
++set_property  -dict {PACKAGE_PIN  F16  IOSTANDARD LVCMOS18} [get_ports RGMII_rd[0]]
++set_property  -dict {PACKAGE_PIN  E17  IOSTANDARD LVCMOS18} [get_ports RGMII_rd[1]]
++set_property  -dict {PACKAGE_PIN  E19  IOSTANDARD LVCMOS18} [get_ports RGMII_rd[2]]
++set_property  -dict {PACKAGE_PIN  E18  IOSTANDARD LVCMOS18} [get_ports RGMII_rd[3]]
++set_property  -dict {PACKAGE_PIN  D18  IOSTANDARD LVCMOS18} [get_ports RGMII_txc]
++set_property  -dict {PACKAGE_PIN  F20  IOSTANDARD LVCMOS18} [get_ports RGMII_tx_ctl]
++set_property  -dict {PACKAGE_PIN  F19  IOSTANDARD LVCMOS18} [get_ports RGMII_td[0]]
++set_property  -dict {PACKAGE_PIN  D20  IOSTANDARD LVCMOS18} [get_ports RGMII_td[1]]
++set_property  -dict {PACKAGE_PIN  D19  IOSTANDARD LVCMOS18} [get_ports RGMII_td[2]]
++set_property  -dict {PACKAGE_PIN  C20  IOSTANDARD LVCMOS18} [get_ports RGMII_td[3]]
++set_property  -dict {PACKAGE_PIN  B20  IOSTANDARD LVCMOS18} [get_ports MDIO_PHY_mdc]
++set_property  -dict {PACKAGE_PIN  A20  IOSTANDARD LVCMOS18} [get_ports MDIO_PHY_mdio_io]
++set_property  -dict {PACKAGE_PIN  B19  IOSTANDARD LVCMOS18} [get_ports eth_rst_n]
++
++# VCXO, reference inputs and VCXO tuning DAC
++set_property  -dict {PACKAGE_PIN  L16  IOSTANDARD LVCMOS18} [get_ports CLK_40MHz_FPGA]
++set_property  -dict {PACKAGE_PIN  J18  IOSTANDARD LVCMOS18} [get_ports CLKIN_10MHz]
++set_property  -dict {PACKAGE_PIN  Y7   IOSTANDARD LVCMOS33} [get_ports PPS_IN]
++set_property  -dict {PACKAGE_PIN  U9   IOSTANDARD LVCMOS33} [get_ports PPS_GPS]
++set_property  -dict {PACKAGE_PIN  Y8   IOSTANDARD LVCMOS33} [get_ports PPS_LED]
++set_property  -dict {PACKAGE_PIN  Y6   IOSTANDARD LVCMOS33} [get_ports PPS_LOCKED]
++set_property  -dict {PACKAGE_PIN  Y9   IOSTANDARD LVCMOS33} [get_ports REF_10M_LOCKED]
++set_property  -dict {PACKAGE_PIN  T9   IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_nSYNC]
++set_property  -dict {PACKAGE_PIN  V5   IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_SCLK]
++set_property  -dict {PACKAGE_PIN  U10  IOSTANDARD LVCMOS33} [get_ports CLK_40M_DAC_DIN]
++
++# UARTs
++set_property  -dict {PACKAGE_PIN  Y13  IOSTANDARD LVCMOS33} [get_ports uart_gps_rxd]
++set_property  -dict {PACKAGE_PIN  W10  IOSTANDARD LVCMOS33} [get_ports uart_gps_txd]
++
++# GPS module
++set_property  -dict {PACKAGE_PIN  W8   IOSTANDARD LVCMOS33} [get_ports GPS_RSTN]
++set_property  -dict {PACKAGE_PIN  W9   IOSTANDARD LVCMOS33} [get_ports GPS_PWEN]
++
++# RF front-end
++set_property  -dict {PACKAGE_PIN  T5   IOSTANDARD LVCMOS33} [get_ports FE_RX1_SEL1]
++set_property  -dict {PACKAGE_PIN  Y12  IOSTANDARD LVCMOS33} [get_ports FE_RX2_SEL1]
++set_property  -dict {PACKAGE_PIN  V11  IOSTANDARD LVCMOS33} [get_ports FE_TXRX1_SEL1]
++set_property  -dict {PACKAGE_PIN  V6   IOSTANDARD LVCMOS33} [get_ports FE_TXRX2_SEL1]
++set_property  -dict {PACKAGE_PIN  W11  IOSTANDARD LVCMOS33} [get_ports TX1_AMP_EN]
++set_property  -dict {PACKAGE_PIN  Y11  IOSTANDARD LVCMOS33} [get_ports TX2_AMP_EN]
++
++
++# clocks
++
++create_clock -name rx_clk -period  16.27 [get_ports rx_clk_in]
++
++create_clock -name clk_fpga_0 -period 10 [get_pins "i_system_wrapper/system_i/sys_ps7/inst/PS7_i/FCLKCLK[0]"]
++create_clock -name clk_fpga_1 -period  5 [get_pins "i_system_wrapper/system_i/sys_ps7/inst/PS7_i/FCLKCLK[1]"]
++
++create_clock -name spi0_clk      -period 40   [get_pins -hier */EMIOSPI0SCLKO]
++
++set_input_jitter clk_fpga_0 0.3
++set_input_jitter clk_fpga_1 0.15
++
++# RGMII receive clock from the PHY (125 MHz), as in the original project
++create_clock -period 8.000 [get_ports RGMII_rxc]
++
++# CLK_40MHz_FPGA (VCXO, 40 MHz) feeds the PLL inside axi_vcxo_ctrl. The
++# original project has no clock constraint for it, so that logic is not timed;
++# this is kept as is. See projects/ant/README.md before adding one.
++
++set_false_path -from [get_pins {i_system_wrapper/system_i/axi_ad9361/inst/i_rx/i_up_adc_common/up_adc_gpio_out_int_reg[0]/C}]
++set_false_path -from [get_pins {i_system_wrapper/system_i/axi_ad9361/inst/i_tx/i_up_dac_common/up_dac_gpio_out_int_reg[0]/C}]
+diff --git a/projects/e310v2/system_project.tcl b/projects/e310v2/system_project.tcl
+new file mode 100644
+index 0000000..ab4c044
+--- /dev/null
++++ b/projects/e310v2/system_project.tcl
+@@ -0,0 +1,23 @@
++###############################################################################
++## Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++### SPDX short identifier: ADIBSD
++###############################################################################
++
++# ANTSDR E310 v2 (e310v2): Zynq-7020 + AD9361, derived from projects/pluto.
++
++source ../../scripts/adi_env.tcl
++source $ad_hdl_dir/projects/scripts/adi_project_xilinx.tcl
++source $ad_hdl_dir/projects/scripts/adi_board.tcl
++
++adi_project_create e310v2 0 {} "xc7z020clg400-2"
++
++adi_project_files e310v2 [list \
++  "system_top.v" \
++  "system_constr.xdc" \
++  "$ad_hdl_dir/library/common/ad_iobuf.v"]
++
++# As in the original ANTSDR project: the PS7 IP's own constraint file is not
++# used. The MIO/DDR pins are dedicated PS pins and are configured by the FSBL.
++set_property is_enabled false [get_files  *system_sys_ps7_0.xdc]
++adi_project_run e310v2
++source $ad_hdl_dir/library/axi_ad9361/axi_ad9361_delay.tcl
+diff --git a/projects/e310v2/system_top.v b/projects/e310v2/system_top.v
+new file mode 100644
+index 0000000..74a33b9
+--- /dev/null
++++ b/projects/e310v2/system_top.v
+@@ -0,0 +1,239 @@
++// ***************************************************************************
++// ***************************************************************************
++// Copyright (C) 2014-2023 Analog Devices, Inc. All rights reserved.
++//
++// In this HDL repository, there are many different and unique modules, consisting
++// of various HDL (Verilog or VHDL) components. The individual modules are
++// developed independently, and may be accompanied by separate and unique license
++// terms.
++//
++// The user should read each of these license terms, and understand the
++// freedoms and responsibilities that he or she has by using this source/core.
++//
++// This core is distributed in the hope that it will be useful, but WITHOUT ANY
++// WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
++// A PARTICULAR PURPOSE.
++//
++// Redistribution and use of source or resulting binaries, with or without modification
++// of this file, are permitted under one of the following two license terms:
++//
++//   1. The GNU General Public License version 2 as published by the
++//      Free Software Foundation, which can be found in the top level directory
++//      of this repository (LICENSE_GPL2), and also online at:
++//      <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>
++//
++// OR
++//
++//   2. An ADI specific BSD license, which can be found in the top level directory
++//      of this repository (LICENSE_ADIBSD), and also on-line at:
++//      https://github.com/analogdevicesinc/hdl/blob/main/LICENSE_ADIBSD
++//      This will allow to generate bit files and not release the source code,
++//      as long as it attaches to an ADI device.
++//
++// ***************************************************************************
++// ***************************************************************************
++
++
++// ANTSDR E310 v2 (e310v2) top level, derived from projects/pluto.
++//
++// EMIO GPIO map (Linux gpio number = 54 + bit):
++//   [13: 0]  AD9361 resetb, en_agc, ctl[3:0], status[7:0] (as on pluto)
++//   [16:14]  loopback; 15 = up_enable, 16 = up_txnrx (as on pluto)
++//   others   unused, read as 0
++//
++// The RF front-end selects, TX amplifier enables, GPS power/reset and the
++// PHY reset are constants, as in the original design.
++
++`timescale 1ns/100ps
++
++module system_top (
++
++  inout   [14:0]  ddr_addr,
++  inout   [ 2:0]  ddr_ba,
++  inout           ddr_cas_n,
++  inout           ddr_ck_n,
++  inout           ddr_ck_p,
++  inout           ddr_cke,
++  inout           ddr_cs_n,
++  inout   [ 3:0]  ddr_dm,
++  inout   [31:0]  ddr_dq,
++  inout   [ 3:0]  ddr_dqs_n,
++  inout   [ 3:0]  ddr_dqs_p,
++  inout           ddr_odt,
++  inout           ddr_ras_n,
++  inout           ddr_reset_n,
++  inout           ddr_we_n,
++
++  inout           fixed_io_ddr_vrn,
++  inout           fixed_io_ddr_vrp,
++  inout   [53:0]  fixed_io_mio,
++  inout           fixed_io_ps_clk,
++  inout           fixed_io_ps_porb,
++  inout           fixed_io_ps_srstb,
++
++  // ethernet PHY (RGMII through gmii_to_rgmii)
++  output          MDIO_PHY_mdc,
++  inout           MDIO_PHY_mdio_io,
++  input   [ 3:0]  RGMII_rd,
++  input           RGMII_rx_ctl,
++  input           RGMII_rxc,
++  output  [ 3:0]  RGMII_td,
++  output          RGMII_tx_ctl,
++  output          RGMII_txc,
++  output          eth_rst_n,
++
++  // GPS module UART (PS UART0 over EMIO)
++  input           uart_gps_rxd,
++  output          uart_gps_txd,
++
++  input           rx_clk_in,
++  input           rx_frame_in,
++  input   [11:0]  rx_data_in,
++  output          tx_clk_out,
++  output          tx_frame_out,
++  output  [11:0]  tx_data_out,
++
++  output          enable,
++  output          txnrx,
++
++  inout           gpio_resetb,
++  inout           gpio_en_agc,
++  inout   [ 3:0]  gpio_ctl,
++  inout   [ 7:0]  gpio_status,
++
++  output          spi_csn,
++  output          spi_clk,
++  output          spi_mosi,
++  input           spi_miso,
++
++  // 40 MHz VCXO
++  input           CLK_40MHz_FPGA,
++  // external reference: 10 MHz or PPS, selected by software; GPS PPS
++  input           PPS_IN,
++  input           CLKIN_10MHz,
++  input           PPS_GPS,
++  output          PPS_LED,
++  output          PPS_LOCKED,
++  output          REF_10M_LOCKED,
++
++  output          GPS_RSTN,
++  output          GPS_PWEN,
++
++  // VCXO tuning DAC
++  output          CLK_40M_DAC_nSYNC,
++  output          CLK_40M_DAC_SCLK,
++  output          CLK_40M_DAC_DIN,
++
++  // RF front-end
++  output          FE_TXRX2_SEL1,
++  output          FE_TXRX1_SEL1,
++  output          FE_RX2_SEL1,
++  output          FE_RX1_SEL1,
++  output          TX1_AMP_EN,
++  output          TX2_AMP_EN
++);
++
++  // internal signals
++
++  wire    [63:0]  gpio_i;
++  wire    [63:0]  gpio_o;
++  wire    [63:0]  gpio_t;
++
++  // instantiations
++
++  ad_iobuf #(
++    .DATA_WIDTH(14)
++  ) i_iobuf (
++    .dio_t (gpio_t[13:0]),
++    .dio_i (gpio_o[13:0]),
++    .dio_o (gpio_i[13:0]),
++    .dio_p ({ gpio_resetb,        // 13:13
++              gpio_en_agc,        // 12:12
++              gpio_ctl,           // 11: 8
++              gpio_status}));     //  7: 0
++
++  assign gpio_i[16:14] = gpio_o[16:14];
++  assign gpio_i[63:17] = 47'd0;
++
++  assign eth_rst_n = 1'b1;
++  assign FE_TXRX2_SEL1 = 1'b0;
++  assign FE_TXRX1_SEL1 = 1'b1;
++  assign FE_RX2_SEL1 = 1'b0;
++  assign FE_RX1_SEL1 = 1'b1;
++  assign TX1_AMP_EN = 1'b1;
++  assign TX2_AMP_EN = 1'b1;
++  assign GPS_RSTN = 1'b1;
++  assign GPS_PWEN = 1'b1;
++
++  system_wrapper i_system_wrapper (
++    .CLKIN_10MHz (CLKIN_10MHz),
++    .CLK_40MHz_FPGA (CLK_40MHz_FPGA),
++    .CLK_40M_DAC_DIN (CLK_40M_DAC_DIN),
++    .CLK_40M_DAC_SCLK (CLK_40M_DAC_SCLK),
++    .CLK_40M_DAC_nSYNC (CLK_40M_DAC_nSYNC),
++    .PPS_GPS (PPS_GPS),
++    .PPS_IN (PPS_IN),
++    .PPS_LED (PPS_LED),
++    .PPS_LOCKED (PPS_LOCKED),
++    .REF_10M_LOCKED (REF_10M_LOCKED),
++    .MDIO_PHY_mdc (MDIO_PHY_mdc),
++    .MDIO_PHY_mdio_io (MDIO_PHY_mdio_io),
++    .RGMII_rd (RGMII_rd),
++    .RGMII_rx_ctl (RGMII_rx_ctl),
++    .RGMII_rxc (RGMII_rxc),
++    .RGMII_td (RGMII_td),
++    .RGMII_tx_ctl (RGMII_tx_ctl),
++    .RGMII_txc (RGMII_txc),
++    .uart_gps_rxd (uart_gps_rxd),
++    .uart_gps_txd (uart_gps_txd),
++    .ddr_addr (ddr_addr),
++    .ddr_ba (ddr_ba),
++    .ddr_cas_n (ddr_cas_n),
++    .ddr_ck_n (ddr_ck_n),
++    .ddr_ck_p (ddr_ck_p),
++    .ddr_cke (ddr_cke),
++    .ddr_cs_n (ddr_cs_n),
++    .ddr_dm (ddr_dm),
++    .ddr_dq (ddr_dq),
++    .ddr_dqs_n (ddr_dqs_n),
++    .ddr_dqs_p (ddr_dqs_p),
++    .ddr_odt (ddr_odt),
++    .ddr_ras_n (ddr_ras_n),
++    .ddr_reset_n (ddr_reset_n),
++    .ddr_we_n (ddr_we_n),
++    .enable (enable),
++    .fixed_io_ddr_vrn (fixed_io_ddr_vrn),
++    .fixed_io_ddr_vrp (fixed_io_ddr_vrp),
++    .fixed_io_mio (fixed_io_mio),
++    .fixed_io_ps_clk (fixed_io_ps_clk),
++    .fixed_io_ps_porb (fixed_io_ps_porb),
++    .fixed_io_ps_srstb (fixed_io_ps_srstb),
++    .gpio_i (gpio_i),
++    .gpio_o (gpio_o),
++    .gpio_t (gpio_t),
++    .rx_clk_in (rx_clk_in),
++    .rx_data_in (rx_data_in),
++    .rx_frame_in (rx_frame_in),
++
++    .spi0_clk_i (1'b0),
++    .spi0_clk_o (spi_clk),
++    .spi0_csn_0_o (spi_csn),
++    .spi0_csn_1_o (),
++    .spi0_csn_2_o (),
++    .spi0_csn_i (1'b1),
++    .spi0_sdi_i (spi_miso),
++    .spi0_sdo_i (1'b0),
++    .spi0_sdo_o (spi_mosi),
++
++    // no external TDD sync input on this board
++    .tdd_ext_sync (1'b0),
++    .txdata_o (),
++
++    .tx_clk_out (tx_clk_out),
++    .tx_data_out (tx_data_out),
++    .tx_frame_out (tx_frame_out),
++    .txnrx (txnrx),
++    .up_enable (gpio_o[15]),
++    .up_txnrx (gpio_o[16]));
++
++endmodule

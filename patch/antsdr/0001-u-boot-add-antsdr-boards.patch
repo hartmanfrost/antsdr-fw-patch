@@ -1,0 +1,1360 @@
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index accf1774..c9da3655 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -233,11 +233,14 @@ dtb-$(CONFIG_ARCH_ZYNQ) += \
+ 	zynq-cse-qspi-x2-single.dtb \
+ 	zynq-cse-qspi-x2-stacked.dtb \
+ 	zynq-dlc20-rev1.0.dtb \
++	zynq-e200.dtb \
++	zynq-e310v2.dtb \
+ 	zynq-microzed.dtb \
+ 	zynq-minized.dtb \
+ 	zynq-picozed.dtb \
+ 	zynq-adrv9361.dtb \
+ 	zynq-adrv9364.dtb \
++	zynq-ant.dtb \
+ 	zynq-coraz7s.dtb \
+ 	zynq-m2k.dtb \
+ 	zynq-pluto-sdr.dtb \
+diff --git a/arch/arm/dts/zynq-ant.dts b/arch/arm/dts/zynq-ant.dts
+new file mode 100644
+index 00000000..8a26b4f2
+--- /dev/null
++++ b/arch/arm/dts/zynq-ant.dts
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * MicroPhase ANTSDR E310 ("ant", Hamgeek E310) U-Boot device tree
++ *
++ * Derived from zynq-pluto-sdr.dts and the MicroPhase plutosdr-fw v0.39
++ * zynq-ant-sdr.dts.
++ */
++/dts-v1/;
++#include "zynq-7000.dtsi"
++#include <dt-bindings/gpio/gpio.h>
++
++/ {
++	model = "Analog Devices E310 board";
++	compatible = "xlnx,zynq-7000";
++
++	aliases {
++		ethernet0 = &gem0;
++		serial0 = &uart1;
++		serial1 = &nulldev;
++		spi0 = &qspi;
++		mmc0 = &sdhci0;
++	};
++
++	memory {
++		device_type = "memory";
++		reg = <0x0 0x40000000>;
++	};
++
++	chosen {
++		bootargs = "earlyprintk";
++		linux,stdout-path = &uart1;
++		stdout-path = &uart1;
++	};
++
++	usb_phy0: phy0 {
++		compatible = "usb-nop-xceiv";
++		#phy-cells = <0>;
++	};
++
++	nulldev: nulldev {
++		compatible = "nulldev-serial";
++	};
++};
++
++&qspi {
++	status = "okay";
++	is-dual = <0>;
++	num-cs = <1>;
++	flash@0 {
++		compatible = "jedec,spi-nor";
++		reg = <0x0>;
++		spi-tx-bus-width = <1>;
++		spi-rx-bus-width = <4>;
++		spi-max-frequency = <50000000>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++		partition@qspi-fsbl-uboot {
++			label = "qspi-fsbl-uboot";
++			reg = <0x0 0x100000>; /* 1M */
++		};
++		partition@qspi-uboot-env {
++			label = "qspi-uboot-env";
++			reg = <0x100000 0x20000>; /* 128k */
++		};
++		partition@qspi-nvmfs {
++			label = "qspi-nvmfs";
++			reg = <0x120000 0xE0000>; /* 896k */
++		};
++		partition@qspi-linux {
++			label = "qspi-linux";
++			reg = <0x200000 0x1E00000>; /* 30M */
++		};
++	};
++};
++
++&uart1 {
++	status = "okay";
++};
++
++&usb0 {
++	status = "okay";
++	dr_mode = "host";
++	usb-phy = <&usb_phy0>;
++};
++
++&sdhci0 {
++	status = "okay";
++};
++
++&gem0 {
++	status = "okay";
++	phy-mode = "rgmii-id";
++	phy-handle = <&ethernet_phy0>;
++
++	/* The PHY sits in an mdio subnode so that DM_ETH_PHY binds it */
++	mdio {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		/* Marvell 88E1512 */
++		ethernet_phy0: ethernet-phy@0 {
++			reg = <0>;
++			/*
++			 * MIO46, active low (PCW_ENET_RESET_POLARITY in the
++			 * XSA). The FSBL pulses it for 1 ms in ps7_init; the
++			 * PHY reset here gives the PHY the same settle time as
++			 * Linux needs before the first MDIO access (the 88E151x
++			 * EEE errata writes of the PHY driver select page 0xff
++			 * first and must not be lost).
++			 */
++			reset-gpios = <&gpio0 46 GPIO_ACTIVE_LOW>;
++			reset-assert-us = <10000>;
++			reset-deassert-us = <100000>;
++		};
++	};
++};
+diff --git a/arch/arm/dts/zynq-e200.dts b/arch/arm/dts/zynq-e200.dts
+new file mode 100644
+index 00000000..57619a42
+--- /dev/null
++++ b/arch/arm/dts/zynq-e200.dts
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * MicroPhase ANTSDR E200 U-Boot device tree
++ *
++ * Derived from zynq-pluto-sdr.dts and the MicroPhase plutosdr-fw v0.39
++ * zynq-e200-sdr.dts.
++ *
++ * GEM0 reaches the PHY through a GMII-to-RGMII bridge in the PL, which
++ * does not exist before Linux loads the bitstream: no Ethernet here.
++ */
++/dts-v1/;
++#include "zynq-7000.dtsi"
++
++/ {
++	model = "Analog Devices E200 board";
++	compatible = "xlnx,zynq-7000";
++
++	aliases {
++		ethernet0 = &gem0;
++		serial0 = &uart0;
++		serial1 = &nulldev;
++		spi0 = &qspi;
++		mmc0 = &sdhci0;
++	};
++
++	memory {
++		device_type = "memory";
++		reg = <0x0 0x20000000>;
++	};
++
++	chosen {
++		bootargs = "earlyprintk";
++		linux,stdout-path = &uart0;
++		stdout-path = &uart0;
++	};
++
++	usb_phy0: phy0 {
++		compatible = "usb-nop-xceiv";
++		#phy-cells = <0>;
++	};
++
++	nulldev: nulldev {
++		compatible = "nulldev-serial";
++	};
++};
++
++&qspi {
++	status = "okay";
++	is-dual = <0>;
++	num-cs = <1>;
++	flash@0 {
++		compatible = "jedec,spi-nor";
++		reg = <0x0>;
++		spi-tx-bus-width = <1>;
++		spi-rx-bus-width = <4>;
++		spi-max-frequency = <50000000>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++		partition@qspi-fsbl-uboot {
++			label = "qspi-fsbl-uboot";
++			reg = <0x0 0x100000>; /* 1M */
++		};
++		partition@qspi-uboot-env {
++			label = "qspi-uboot-env";
++			reg = <0x100000 0x20000>; /* 128k */
++		};
++		partition@qspi-nvmfs {
++			label = "qspi-nvmfs";
++			reg = <0x120000 0xE0000>; /* 896k */
++		};
++		partition@qspi-linux {
++			label = "qspi-linux";
++			reg = <0x200000 0x1E00000>; /* 30M */
++		};
++	};
++};
++
++&uart0 {
++	status = "okay";
++};
++
++&usb0 {
++	status = "okay";
++	dr_mode = "host";
++	usb-phy = <&usb_phy0>;
++};
++
++&sdhci0 {
++	status = "okay";
++};
+diff --git a/arch/arm/dts/zynq-e310v2.dts b/arch/arm/dts/zynq-e310v2.dts
+new file mode 100644
+index 00000000..c0df3a39
+--- /dev/null
++++ b/arch/arm/dts/zynq-e310v2.dts
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * MicroPhase ANTSDR E310 v2 (E316) U-Boot device tree
++ *
++ * Derived from zynq-pluto-sdr.dts and the MicroPhase plutosdr-fw v0.39
++ * zynq-e310v2-sdr.dts.
++ *
++ * GEM0 reaches the PHY through a GMII-to-RGMII bridge in the PL, which
++ * does not exist before Linux loads the bitstream: no Ethernet here.
++ */
++/dts-v1/;
++#include "zynq-7000.dtsi"
++
++/ {
++	model = "Analog Devices E316 board";
++	compatible = "xlnx,zynq-7000";
++
++	aliases {
++		ethernet0 = &gem0;
++		serial0 = &uart1;
++		serial1 = &nulldev;
++		spi0 = &qspi;
++		mmc0 = &sdhci0;
++	};
++
++	memory {
++		device_type = "memory";
++		reg = <0x0 0x40000000>;
++	};
++
++	chosen {
++		bootargs = "earlyprintk";
++		linux,stdout-path = &uart1;
++		stdout-path = &uart1;
++	};
++
++	usb_phy0: phy0 {
++		compatible = "usb-nop-xceiv";
++		#phy-cells = <0>;
++	};
++
++	nulldev: nulldev {
++		compatible = "nulldev-serial";
++	};
++};
++
++&qspi {
++	status = "okay";
++	is-dual = <0>;
++	num-cs = <1>;
++	flash@0 {
++		compatible = "jedec,spi-nor";
++		reg = <0x0>;
++		spi-tx-bus-width = <1>;
++		spi-rx-bus-width = <4>;
++		spi-max-frequency = <50000000>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++		partition@qspi-fsbl-uboot {
++			label = "qspi-fsbl-uboot";
++			reg = <0x0 0x100000>; /* 1M */
++		};
++		partition@qspi-uboot-env {
++			label = "qspi-uboot-env";
++			reg = <0x100000 0x20000>; /* 128k */
++		};
++		partition@qspi-nvmfs {
++			label = "qspi-nvmfs";
++			reg = <0x120000 0xE0000>; /* 896k */
++		};
++		partition@qspi-linux {
++			label = "qspi-linux";
++			reg = <0x200000 0x1E00000>; /* 30M */
++		};
++	};
++};
++
++&uart1 {
++	status = "okay";
++};
++
++&usb0 {
++	status = "okay";
++	dr_mode = "host";
++	usb-phy = <&usb_phy0>;
++};
++
++&sdhci0 {
++	status = "okay";
++};
+diff --git a/board/xilinx/zynq/Kconfig b/board/xilinx/zynq/Kconfig
+index ff736f59..1bdee1b1 100644
+--- a/board/xilinx/zynq/Kconfig
++++ b/board/xilinx/zynq/Kconfig
+@@ -48,4 +48,57 @@ config SPI_FLASH_LOCK_ADI
+ 	  the generic Micron lock which does not handle bottom protect
+ 	  correctly on N25Q256.
+ 
++config ADI_FACTORY_RESET_BUTTON
++	bool "MIO14 is a push button (factory reset at power-up)"
++	depends on CMD_ADI_HWREF
++	default y
++	help
++	  misc_init_r() reads MIO14 and, when it is low, resets the saved
++	  environment to the built-in defaults (the PlutoSDR button). The
++	  ANTSDR environment (zynq_antsdr.h) also enters DFU SF mode from
++	  qspiboot when it is low. Say N on boards that have no such button
++	  on MIO14.
++
++config ADI_ENV_PRESERVE
++	string "Variables kept when the environment version changes"
++	depends on CMD_ADI_HWREF
++	default ""
++	help
++	  Space separated list of environment variables that survive the
++	  reset to the built-in defaults which misc_init_r() performs when
++	  the saved env_version differs from the one of this U-Boot. Meant
++	  for per-board settings (MAC and IP addresses, host name, AD936x
++	  options). Empty resets everything, as on the PlutoSDR.
++
++config ADI_ETHADDR_FROM_FLASH_UID
++	bool "Derive ethaddr from the unique ID of a Winbond SPI flash"
++	depends on CMD_ADI_HWREF && DM_SPI_FLASH
++	help
++	  When the environment has no ethaddr, set a locally administered
++	  MAC address made from the 64-bit unique ID of the boot flash
++	  (Winbond Read Unique ID, 4Bh). The address is the same on every
++	  boot and is only set in RAM. With another flash, or when the ID
++	  cannot be read, the PlutoSDR default 00:0a:35:00:01:22 is set.
++
++config ADI_DFU_FLUSH_ENV
++	bool "Set dfu_alt_num and filesize after a DFU download"
++	depends on CMD_ADI_HWREF && DFU
++	help
++	  After each completed DFU download, set dfu_alt_num to the alt
++	  setting and filesize to the number of bytes written, as the
++	  u-boot-xlnx based bootloader of plutosdr-fw v0.39 did. The
++	  dfu_sf script of the ADI boards uses them to store fit_size
++	  after a firmware.dfu download.
++
++config ADI_MODEBOOT_FROM_BOOTMODE
++	bool "Select modeboot from the boot mode pins on every boot"
++	depends on CMD_ADI_HWREF
++	help
++	  Set modeboot (qspiboot, sdboot, jtagboot) from the boot mode
++	  pins on every boot, as the u-boot-xlnx based bootloader of
++	  plutosdr-fw v0.39 did. Without this option modeboot is only
++	  derived from the pins when the default environment is in use,
++	  so a board strapped for SD boot still runs qspiboot once an
++	  environment has been saved to the SPI flash.
++
+ endif
+diff --git a/board/xilinx/zynq/board.c b/board/xilinx/zynq/board.c
+index b29dc54d..55f6293c 100644
+--- a/board/xilinx/zynq/board.c
++++ b/board/xilinx/zynq/board.c
+@@ -47,41 +47,237 @@ int board_init(void)
+ 
+ #ifdef CONFIG_CMD_ADI_HWREF
+ #include <asm/gpio.h>
++/*
++ * A board header that brings its own default environment defines
++ * ADI_ENV_VERSION; the PlutoSDR, M2K and SidekiqZ2 use PLUTO_ENV_VERSION.
++ */
++#ifndef ADI_ENV_VERSION
+ #include <configs/zynq_pluto_sdr.h>
++#define ADI_ENV_VERSION	PLUTO_ENV_VERSION
++#endif
+ 
+ #define ADI_FACTORY_RESET_GPIO	14
++#define ADI_ENV_PRESERVE_MAX	32
++
++/*
++ * Reset the environment to the built-in defaults, keeping the values of
++ * the variables listed in CONFIG_ADI_ENV_PRESERVE.
++ */
++static void adi_env_set_default(const char *reason)
++{
++	char list[] = CONFIG_ADI_ENV_PRESERVE;
++	char *name[ADI_ENV_PRESERVE_MAX];
++	char *value[ADI_ENV_PRESERVE_MAX];
++	char *p = list, *tok;
++	int i, n = 0;
++
++	if (!CONFIG_ADI_ENV_PRESERVE[0]) {
++		env_set_default(reason, 0);
++		return;
++	}
++
++	while (n < ADI_ENV_PRESERVE_MAX && (tok = strsep(&p, " ")) != NULL) {
++		const char *v;
++
++		if (!*tok)
++			continue;
++		v = env_get(tok);
++		if (!v)
++			continue;
++		value[n] = strdup(v);
++		if (!value[n])
++			break;
++		name[n++] = tok;
++	}
++
++	env_set_default(reason, 0);
++
++	if (n)
++		printf("Keeping:");
++	for (i = 0; i < n; i++) {
++		printf(" %s", name[i]);
++		env_set(name[i], value[i]);
++		free(value[i]);
++	}
++	if (n)
++		printf("\n");
++}
+ 
+ static void adi_check_env_version(void)
+ {
+ 	const char *ver = env_get("env_version");
+ 
+-	if (ver && !strcmp(ver, PLUTO_ENV_VERSION))
++	if (ver && !strcmp(ver, ADI_ENV_VERSION))
+ 		return;
+ 
+ 	printf("Environment version mismatch (%s vs %s), resetting to defaults\n",
+-	       ver ? ver : "none", PLUTO_ENV_VERSION);
+-	env_set_default("env version mismatch", 0);
++	       ver ? ver : "none", ADI_ENV_VERSION);
++	adi_env_set_default("env version mismatch");
+ 	env_save();
+ }
+ 
+-int misc_init_r(void)
++#ifdef CONFIG_ADI_ETHADDR_FROM_FLASH_UID
++#include <spi.h>
++#include <spi_flash.h>
++
++#define ADI_SPINOR_OP_RDID	0x9f
++#define ADI_SPINOR_OP_RDUID	0x4b	/* Winbond Read Unique ID */
++#define ADI_SPINOR_MFR_WINBOND	0xef
++#define ADI_ETHADDR_FALLBACK	"00:0a:35:00:01:22"
++
++static int adi_flash_xfer(struct spi_slave *slave, const u8 *cmd,
++			  unsigned int cmd_len, u8 *buf, unsigned int len)
++{
++	int ret;
++
++	ret = spi_xfer(slave, cmd_len * 8, cmd, NULL, SPI_XFER_BEGIN);
++	if (!ret)
++		ret = spi_xfer(slave, len * 8, NULL, buf, SPI_XFER_END);
++
++	return ret;
++}
++
++/*
++ * Read the 64-bit unique ID of a Winbond boot flash. In 3-byte address
++ * mode the command is 4Bh followed by four dummy bytes; the SPI NOR core
++ * keeps these flashes in that mode (SPI_FLASH_BAR), any other state is
++ * refused rather than guessed.
++ */
++static int adi_flash_uid(u8 uid[8])
++{
++	const u8 rdid = ADI_SPINOR_OP_RDID;
++	const u8 rduid[5] = { ADI_SPINOR_OP_RDUID };
++	struct spi_slave *slave;
++	struct spi_nor *nor;
++	struct udevice *dev;
++	u8 id[3];
++	int ret, i;
++
++	ret = spi_flash_probe_bus_cs(0, 0, &dev);
++	if (ret)
++		return ret;
++
++	nor = dev_get_uclass_priv(dev);
++	slave = dev_get_parent_priv(dev);
++	if (!nor || !slave || nor->addr_width != 3)
++		return -EINVAL;
++
++	ret = spi_claim_bus(slave);
++	if (ret)
++		return ret;
++
++	ret = adi_flash_xfer(slave, &rdid, 1, id, sizeof(id));
++	if (!ret && id[0] != ADI_SPINOR_MFR_WINBOND)
++		ret = -ENODEV;
++	if (!ret)
++		ret = adi_flash_xfer(slave, rduid, sizeof(rduid), uid, 8);
++
++	spi_release_bus(slave);
++	if (ret)
++		return ret;
++
++	/* An all-zero or all-ones answer is no ID */
++	for (i = 1; i < 8 && uid[i] == uid[0]; i++)
++		;
++	if (i == 8 && (uid[0] == 0x00 || uid[0] == 0xff))
++		return -ENODATA;
++
++	return 0;
++}
++
++/*
++ * Without an ethaddr in the environment, derive a locally administered
++ * unicast address from the flash unique ID: 02:<uid0^uid1^uid2^uid3>:
++ * <uid4>:<uid5>:<uid6>:<uid7>. It is set in RAM only; Linux receives it
++ * through the ethernet0 alias of its device tree (fdt_fixup_ethernet).
++ */
++static void adi_ethaddr_from_flash_uid(void)
+ {
+-	gpio_request(ADI_FACTORY_RESET_GPIO, "factory_reset");
+-	gpio_direction_input(ADI_FACTORY_RESET_GPIO);
++	char mac[sizeof("xx:xx:xx:xx:xx:xx")];
++	u8 uid[8];
+ 
+-	if (!gpio_get_value(ADI_FACTORY_RESET_GPIO)) {
+-		printf("Factory reset button pressed: loading default environment\n");
+-		env_set_default("Button pressed", 0);
+-		env_save();
++	if (env_get("ethaddr"))
++		return;
++
++	if (adi_flash_uid(uid)) {
++		printf("No flash unique ID, using ethaddr %s\n",
++		       ADI_ETHADDR_FALLBACK);
++		env_set("ethaddr", ADI_ETHADDR_FALLBACK);
++		return;
++	}
++
++	snprintf(mac, sizeof(mac), "02:%02x:%02x:%02x:%02x:%02x",
++		 uid[0] ^ uid[1] ^ uid[2] ^ uid[3],
++		 uid[4], uid[5], uid[6], uid[7]);
++	env_set("ethaddr", mac);
++}
++#endif
++
++#ifdef CONFIG_ADI_DFU_FLUSH_ENV
++/*
++ * The dfu_sf script updates fit_size after a firmware.dfu download from
++ * these two variables, which the u-boot-xlnx based bootloader of
++ * plutosdr-fw v0.39 set in dfu_flush().
++ */
++void dfu_flush_callback(struct dfu_entity *dfu)
++{
++	env_set_hex("dfu_alt_num", dfu->alt);
++	env_set_hex("filesize", dfu->offset);
++}
++#endif
++
++int misc_init_r(void)
++{
++	if (IS_ENABLED(CONFIG_ADI_FACTORY_RESET_BUTTON)) {
++		gpio_request(ADI_FACTORY_RESET_GPIO, "factory_reset");
++		gpio_direction_input(ADI_FACTORY_RESET_GPIO);
++
++		if (!gpio_get_value(ADI_FACTORY_RESET_GPIO)) {
++			printf("Factory reset button pressed: loading default environment\n");
++			env_set_default("Button pressed", 0);
++			env_save();
++		}
+ 	}
+ 
+ 	adi_check_env_version();
+ 
+-	gpio_free(ADI_FACTORY_RESET_GPIO);
++#ifdef CONFIG_ADI_ETHADDR_FROM_FLASH_UID
++	adi_ethaddr_from_flash_uid();
++#endif
++
++	if (IS_ENABLED(CONFIG_ADI_FACTORY_RESET_BUTTON))
++		gpio_free(ADI_FACTORY_RESET_GPIO);
+ 	return 0;
+ }
+ #endif
+ 
++#ifdef CONFIG_ADI_MODEBOOT_FROM_BOOTMODE
++/* modeboot as selected by the boot mode pins, as in plutosdr-fw v0.39 */
++static void adi_modeboot_from_bootmode(void)
++{
++	switch (zynq_slcr_get_boot_mode() & ZYNQ_BM_MASK) {
++	case ZYNQ_BM_QSPI:
++		env_set("modeboot", "qspiboot");
++		break;
++	case ZYNQ_BM_NAND:
++		env_set("modeboot", "nandboot");
++		break;
++	case ZYNQ_BM_NOR:
++		env_set("modeboot", "norboot");
++		break;
++	case ZYNQ_BM_SD:
++		env_set("modeboot", "sdboot");
++		break;
++	case ZYNQ_BM_JTAG:
++		env_set("modeboot", "jtagboot");
++		break;
++	default:
++		env_set("modeboot", "");
++		break;
++	}
++}
++#endif
++
+ int board_late_init(void)
+ {
+ 	int env_targets_len = 0;
+@@ -90,6 +286,9 @@ int board_late_init(void)
+ 	char *env_targets;
+ 
+ 	if (!(gd->flags & GD_FLG_ENV_DEFAULT)) {
++#ifdef CONFIG_ADI_MODEBOOT_FROM_BOOTMODE
++		adi_modeboot_from_bootmode();
++#endif
+ 		debug("Saved variables - Skipping\n");
+ 		return 0;
+ 	}
+diff --git a/configs/zynq_ant_defconfig b/configs/zynq_ant_defconfig
+new file mode 100644
+index 00000000..502af226
+--- /dev/null
++++ b/configs/zynq_ant_defconfig
+@@ -0,0 +1,128 @@
++CONFIG_ARM=y
++CONFIG_SPL_SYS_DCACHE_OFF=y
++CONFIG_SYS_L2CACHE_OFF=y
++CONFIG_ARCH_ZYNQ=y
++CONFIG_TEXT_BASE=0x4000000
++CONFIG_SF_DEFAULT_SPEED=50000000
++CONFIG_ENV_OFFSET=0x100000
++CONFIG_DM_GPIO=y
++CONFIG_SYS_CONFIG_NAME="zynq_ant"
++CONFIG_DEFAULT_DEVICE_TREE="zynq-ant"
++CONFIG_OF_LIBFDT_OVERLAY=y
++CONFIG_SPL_STACK_R_ADDR=0x200000
++CONFIG_SPL_STACK=0xfffffe00
++CONFIG_SPL_HAS_BSS_LINKER_SECTION=y
++CONFIG_SPL_BSS_START_ADDR=0x100000
++CONFIG_SPL_BSS_MAX_SIZE=0x100000
++CONFIG_SPL_STACK_R=y
++CONFIG_SYS_BOOTM_LEN=0x3c00000
++CONFIG_SYS_LOAD_ADDR=0x0
++CONFIG_SPL=y
++CONFIG_SYS_MEMTEST_START=0x00000000
++CONFIG_SYS_MEMTEST_END=0x00001000
++CONFIG_REMAKE_ELF=y
++CONFIG_SYS_CUSTOM_LDSCRIPT=y
++CONFIG_SYS_LDSCRIPT="arch/arm/mach-zynq/u-boot.lds"
++CONFIG_FIT=y
++# CONFIG_FIT_SIGNATURE is not set
++CONFIG_FIT_VERBOSE=y
++CONFIG_SPL_FIT_PRINT=y
++CONFIG_SPL_LOAD_FIT=y
++CONFIG_SPL_LOAD_FIT_ADDRESS=0x10000000
++CONFIG_LEGACY_IMAGE_FORMAT=y
++CONFIG_BOOTDELAY=0
++# CONFIG_ARCH_FIXUP_FDT_MEMORY is not set
++# CONFIG_USE_PREBOOT is not set
++CONFIG_MISC_INIT_R=y
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="run $modeboot"
++CONFIG_SILENT_CONSOLE=y
++CONFIG_SILENT_U_BOOT_ONLY=y
++CONFIG_SYS_PBSIZE=2071
++CONFIG_HUSH_PARSER=y
++CONFIG_SYS_PROMPT="ant> "
++CONFIG_SPL_MAX_SIZE=0x30000
++# CONFIG_SPL_SHARES_INIT_SP_ADDR is not set
++CONFIG_SPL_SYS_MALLOC=y
++CONFIG_SPL_SYS_MALLOC_SIZE=0x2000000
++CONFIG_SPL_FS_LOAD_PAYLOAD_NAME="u-boot.img"
++CONFIG_SPL_FS_LOAD_ARGS_NAME="system.dtb"
++CONFIG_SPL_FPGA=y
++CONFIG_SPL_OS_BOOT=y
++CONFIG_SPL_PAYLOAD_ARGS_ADDR=0x10000000
++CONFIG_SPL_SPI_LOAD=y
++CONFIG_SYS_SPI_U_BOOT_OFFS=0x100000
++CONFIG_SYS_MAXARGS=32
++# CONFIG_BOOTM_NETBSD is not set
++# CONFIG_CMD_IMLS is not set
++# CONFIG_CMD_XIMG is not set
++# CONFIG_CMD_FLASH is not set
++CONFIG_CMD_DFU=y
++CONFIG_CMD_FPGA_LOADBP=y
++CONFIG_CMD_FPGA_LOADFS=y
++CONFIG_CMD_FPGA_LOADMK=y
++CONFIG_CMD_FPGA_LOADP=y
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_SF=y
++CONFIG_CMD_SPI=y
++CONFIG_CMD_USB=y
++CONFIG_CMD_CACHE=y
++# CONFIG_CMD_NFS is not set
++CONFIG_CMD_EXT4_WRITE=y
++CONFIG_OF_EMBED=y
++CONFIG_ENV_IS_NOWHERE=y
++CONFIG_ENV_IS_IN_SPI_FLASH=y
++CONFIG_SYS_RELOC_GD_ENV_ADDR=y
++CONFIG_SPL_DM_SEQ_ALIAS=y
++CONFIG_DFU_RAM=y
++CONFIG_DFU_SF=y
++CONFIG_SYS_DFU_DATA_BUF_SIZE=0x600000
++CONFIG_FPGA_XILINX=y
++CONFIG_FPGA_ZYNQPL=y
++CONFIG_LED=y
++CONFIG_LED_GPIO=y
++CONFIG_SPI_FLASH_ISSI=y
++CONFIG_SPI_FLASH_MACRONIX=y
++CONFIG_SPI_FLASH_SPANSION=y
++CONFIG_SPI_FLASH_STMICRO=y
++CONFIG_SPI_FLASH_WINBOND=y
++# CONFIG_SPI_FLASH_USE_4K_SECTORS is not set
++CONFIG_ARM_DCC=y
++CONFIG_ZYNQ_SERIAL=y
++CONFIG_NULLDEV_SERIAL=y
++CONFIG_ZYNQ_QSPI=y
++CONFIG_USB=y
++CONFIG_USB_EHCI_HCD=y
++CONFIG_USB_ULPI_VIEWPORT=y
++CONFIG_USB_ULPI=y
++CONFIG_USB_STORAGE=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_MANUFACTURER="Analog Devices Inc."
++CONFIG_USB_GADGET_VENDOR_NUM=0x0456
++CONFIG_USB_GADGET_PRODUCT_NUM=0xb674
++CONFIG_USB_GADGET_VBUS_DRAW=500
++CONFIG_CI_UDC=y
++CONFIG_USB_GADGET_DOWNLOAD=y
++CONFIG_SYS_TIMER_COUNTS_DOWN=y
++CONFIG_REGEX=y
++CONFIG_LIB_RAND=y
++# CONFIG_TOOLS_MKEFICAPSULE is not set
++CONFIG_CMD_ADI_HWREF=y
++CONFIG_SPI_FLASH_LOCK_ADI=y
++CONFIG_CMD_MMC=y
++CONFIG_CMD_FAT=y
++CONFIG_CMD_FS_GENERIC=y
++CONFIG_MMC_SDHCI=y
++CONFIG_MMC_SDHCI_ZYNQ=y
++CONFIG_ENV_OVERWRITE=y
++CONFIG_ADI_ENV_PRESERVE="ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus refclk_source compatible"
++CONFIG_ADI_DFU_FLUSH_ENV=y
++CONFIG_ADI_MODEBOOT_FROM_BOOTMODE=y
++CONFIG_CMD_DHCP=y
++CONFIG_CMD_MII=y
++CONFIG_CMD_MDIO=y
++CONFIG_CMD_PING=y
++CONFIG_DM_ETH_PHY=y
++CONFIG_PHY_MARVELL=y
++CONFIG_ZYNQ_GEM=y
++CONFIG_ADI_ETHADDR_FROM_FLASH_UID=y
+diff --git a/configs/zynq_e200_defconfig b/configs/zynq_e200_defconfig
+new file mode 100644
+index 00000000..40ff51e9
+--- /dev/null
++++ b/configs/zynq_e200_defconfig
+@@ -0,0 +1,122 @@
++CONFIG_ARM=y
++CONFIG_SPL_SYS_DCACHE_OFF=y
++CONFIG_SYS_L2CACHE_OFF=y
++CONFIG_ARCH_ZYNQ=y
++CONFIG_TEXT_BASE=0x4000000
++CONFIG_SF_DEFAULT_SPEED=50000000
++CONFIG_ENV_OFFSET=0x100000
++CONFIG_DM_GPIO=y
++CONFIG_SYS_CONFIG_NAME="zynq_e200"
++CONFIG_DEFAULT_DEVICE_TREE="zynq-e200"
++CONFIG_OF_LIBFDT_OVERLAY=y
++CONFIG_SPL_STACK_R_ADDR=0x200000
++CONFIG_SPL_STACK=0xfffffe00
++CONFIG_SPL_HAS_BSS_LINKER_SECTION=y
++CONFIG_SPL_BSS_START_ADDR=0x100000
++CONFIG_SPL_BSS_MAX_SIZE=0x100000
++CONFIG_SPL_STACK_R=y
++CONFIG_SYS_BOOTM_LEN=0x3c00000
++CONFIG_SYS_LOAD_ADDR=0x0
++CONFIG_SPL=y
++CONFIG_SYS_MEMTEST_START=0x00000000
++CONFIG_SYS_MEMTEST_END=0x00001000
++CONFIG_REMAKE_ELF=y
++CONFIG_SYS_CUSTOM_LDSCRIPT=y
++CONFIG_SYS_LDSCRIPT="arch/arm/mach-zynq/u-boot.lds"
++CONFIG_FIT=y
++# CONFIG_FIT_SIGNATURE is not set
++CONFIG_FIT_VERBOSE=y
++CONFIG_SPL_FIT_PRINT=y
++CONFIG_SPL_LOAD_FIT=y
++CONFIG_SPL_LOAD_FIT_ADDRESS=0x10000000
++CONFIG_LEGACY_IMAGE_FORMAT=y
++CONFIG_BOOTDELAY=0
++# CONFIG_ARCH_FIXUP_FDT_MEMORY is not set
++# CONFIG_USE_PREBOOT is not set
++CONFIG_MISC_INIT_R=y
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="run $modeboot"
++CONFIG_SILENT_CONSOLE=y
++CONFIG_SILENT_U_BOOT_ONLY=y
++CONFIG_SYS_PBSIZE=2071
++CONFIG_HUSH_PARSER=y
++CONFIG_SYS_PROMPT="ANTSDR> "
++CONFIG_SPL_MAX_SIZE=0x30000
++# CONFIG_SPL_SHARES_INIT_SP_ADDR is not set
++CONFIG_SPL_SYS_MALLOC=y
++CONFIG_SPL_SYS_MALLOC_SIZE=0x2000000
++CONFIG_SPL_FS_LOAD_PAYLOAD_NAME="u-boot.img"
++CONFIG_SPL_FS_LOAD_ARGS_NAME="system.dtb"
++CONFIG_SPL_FPGA=y
++CONFIG_SPL_OS_BOOT=y
++CONFIG_SPL_PAYLOAD_ARGS_ADDR=0x10000000
++CONFIG_SPL_SPI_LOAD=y
++CONFIG_SYS_SPI_U_BOOT_OFFS=0x100000
++CONFIG_SYS_MAXARGS=32
++# CONFIG_BOOTM_NETBSD is not set
++# CONFIG_CMD_IMLS is not set
++# CONFIG_CMD_XIMG is not set
++# CONFIG_CMD_FLASH is not set
++CONFIG_CMD_DFU=y
++CONFIG_CMD_FPGA_LOADBP=y
++CONFIG_CMD_FPGA_LOADFS=y
++CONFIG_CMD_FPGA_LOADMK=y
++CONFIG_CMD_FPGA_LOADP=y
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_SF=y
++CONFIG_CMD_SPI=y
++CONFIG_CMD_USB=y
++CONFIG_CMD_CACHE=y
++# CONFIG_CMD_NET is not set
++# CONFIG_CMD_NFS is not set
++CONFIG_CMD_EXT4_WRITE=y
++CONFIG_OF_EMBED=y
++CONFIG_ENV_IS_NOWHERE=y
++CONFIG_ENV_IS_IN_SPI_FLASH=y
++CONFIG_SYS_RELOC_GD_ENV_ADDR=y
++CONFIG_SPL_DM_SEQ_ALIAS=y
++CONFIG_DFU_RAM=y
++CONFIG_DFU_SF=y
++CONFIG_SYS_DFU_DATA_BUF_SIZE=0x600000
++CONFIG_FPGA_XILINX=y
++CONFIG_FPGA_ZYNQPL=y
++CONFIG_LED=y
++CONFIG_LED_GPIO=y
++CONFIG_SPI_FLASH_ISSI=y
++CONFIG_SPI_FLASH_MACRONIX=y
++CONFIG_SPI_FLASH_SPANSION=y
++CONFIG_SPI_FLASH_STMICRO=y
++CONFIG_SPI_FLASH_WINBOND=y
++# CONFIG_SPI_FLASH_USE_4K_SECTORS is not set
++CONFIG_ARM_DCC=y
++CONFIG_ZYNQ_SERIAL=y
++CONFIG_NULLDEV_SERIAL=y
++CONFIG_ZYNQ_QSPI=y
++CONFIG_USB=y
++CONFIG_USB_EHCI_HCD=y
++CONFIG_USB_ULPI_VIEWPORT=y
++CONFIG_USB_ULPI=y
++CONFIG_USB_STORAGE=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_MANUFACTURER="Analog Devices Inc."
++CONFIG_USB_GADGET_VENDOR_NUM=0x0456
++CONFIG_USB_GADGET_PRODUCT_NUM=0xb674
++CONFIG_USB_GADGET_VBUS_DRAW=500
++CONFIG_CI_UDC=y
++CONFIG_USB_GADGET_DOWNLOAD=y
++CONFIG_SYS_TIMER_COUNTS_DOWN=y
++CONFIG_REGEX=y
++CONFIG_LIB_RAND=y
++# CONFIG_TOOLS_MKEFICAPSULE is not set
++CONFIG_CMD_ADI_HWREF=y
++CONFIG_SPI_FLASH_LOCK_ADI=y
++CONFIG_CMD_MMC=y
++CONFIG_CMD_FAT=y
++CONFIG_CMD_FS_GENERIC=y
++CONFIG_MMC_SDHCI=y
++CONFIG_MMC_SDHCI_ZYNQ=y
++CONFIG_ENV_OVERWRITE=y
++CONFIG_ADI_ENV_PRESERVE="ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus refclk_source compatible"
++CONFIG_ADI_DFU_FLUSH_ENV=y
++CONFIG_ADI_MODEBOOT_FROM_BOOTMODE=y
++# CONFIG_ADI_FACTORY_RESET_BUTTON is not set
+diff --git a/configs/zynq_e310v2_defconfig b/configs/zynq_e310v2_defconfig
+new file mode 100644
+index 00000000..4bcb71e1
+--- /dev/null
++++ b/configs/zynq_e310v2_defconfig
+@@ -0,0 +1,121 @@
++CONFIG_ARM=y
++CONFIG_SPL_SYS_DCACHE_OFF=y
++CONFIG_SYS_L2CACHE_OFF=y
++CONFIG_ARCH_ZYNQ=y
++CONFIG_TEXT_BASE=0x4000000
++CONFIG_SF_DEFAULT_SPEED=50000000
++CONFIG_ENV_OFFSET=0x100000
++CONFIG_DM_GPIO=y
++CONFIG_SYS_CONFIG_NAME="zynq_e310v2"
++CONFIG_DEFAULT_DEVICE_TREE="zynq-e310v2"
++CONFIG_OF_LIBFDT_OVERLAY=y
++CONFIG_SPL_STACK_R_ADDR=0x200000
++CONFIG_SPL_STACK=0xfffffe00
++CONFIG_SPL_HAS_BSS_LINKER_SECTION=y
++CONFIG_SPL_BSS_START_ADDR=0x100000
++CONFIG_SPL_BSS_MAX_SIZE=0x100000
++CONFIG_SPL_STACK_R=y
++CONFIG_SYS_BOOTM_LEN=0x3c00000
++CONFIG_SYS_LOAD_ADDR=0x0
++CONFIG_SPL=y
++CONFIG_SYS_MEMTEST_START=0x00000000
++CONFIG_SYS_MEMTEST_END=0x00001000
++CONFIG_REMAKE_ELF=y
++CONFIG_SYS_CUSTOM_LDSCRIPT=y
++CONFIG_SYS_LDSCRIPT="arch/arm/mach-zynq/u-boot.lds"
++CONFIG_FIT=y
++# CONFIG_FIT_SIGNATURE is not set
++CONFIG_FIT_VERBOSE=y
++CONFIG_SPL_FIT_PRINT=y
++CONFIG_SPL_LOAD_FIT=y
++CONFIG_SPL_LOAD_FIT_ADDRESS=0x10000000
++CONFIG_LEGACY_IMAGE_FORMAT=y
++CONFIG_BOOTDELAY=0
++# CONFIG_ARCH_FIXUP_FDT_MEMORY is not set
++# CONFIG_USE_PREBOOT is not set
++CONFIG_MISC_INIT_R=y
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="run $modeboot"
++CONFIG_SILENT_CONSOLE=y
++CONFIG_SILENT_U_BOOT_ONLY=y
++CONFIG_SYS_PBSIZE=2071
++CONFIG_HUSH_PARSER=y
++CONFIG_SYS_PROMPT="ANTSDR> "
++CONFIG_SPL_MAX_SIZE=0x30000
++# CONFIG_SPL_SHARES_INIT_SP_ADDR is not set
++CONFIG_SPL_SYS_MALLOC=y
++CONFIG_SPL_SYS_MALLOC_SIZE=0x2000000
++CONFIG_SPL_FS_LOAD_PAYLOAD_NAME="u-boot.img"
++CONFIG_SPL_FS_LOAD_ARGS_NAME="system.dtb"
++CONFIG_SPL_FPGA=y
++CONFIG_SPL_OS_BOOT=y
++CONFIG_SPL_PAYLOAD_ARGS_ADDR=0x10000000
++CONFIG_SPL_SPI_LOAD=y
++CONFIG_SYS_SPI_U_BOOT_OFFS=0x100000
++CONFIG_SYS_MAXARGS=32
++# CONFIG_BOOTM_NETBSD is not set
++# CONFIG_CMD_IMLS is not set
++# CONFIG_CMD_XIMG is not set
++# CONFIG_CMD_FLASH is not set
++CONFIG_CMD_DFU=y
++CONFIG_CMD_FPGA_LOADBP=y
++CONFIG_CMD_FPGA_LOADFS=y
++CONFIG_CMD_FPGA_LOADMK=y
++CONFIG_CMD_FPGA_LOADP=y
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_SF=y
++CONFIG_CMD_SPI=y
++CONFIG_CMD_USB=y
++CONFIG_CMD_CACHE=y
++# CONFIG_CMD_NET is not set
++# CONFIG_CMD_NFS is not set
++CONFIG_CMD_EXT4_WRITE=y
++CONFIG_OF_EMBED=y
++CONFIG_ENV_IS_NOWHERE=y
++CONFIG_ENV_IS_IN_SPI_FLASH=y
++CONFIG_SYS_RELOC_GD_ENV_ADDR=y
++CONFIG_SPL_DM_SEQ_ALIAS=y
++CONFIG_DFU_RAM=y
++CONFIG_DFU_SF=y
++CONFIG_SYS_DFU_DATA_BUF_SIZE=0x600000
++CONFIG_FPGA_XILINX=y
++CONFIG_FPGA_ZYNQPL=y
++CONFIG_LED=y
++CONFIG_LED_GPIO=y
++CONFIG_SPI_FLASH_ISSI=y
++CONFIG_SPI_FLASH_MACRONIX=y
++CONFIG_SPI_FLASH_SPANSION=y
++CONFIG_SPI_FLASH_STMICRO=y
++CONFIG_SPI_FLASH_WINBOND=y
++# CONFIG_SPI_FLASH_USE_4K_SECTORS is not set
++CONFIG_ARM_DCC=y
++CONFIG_ZYNQ_SERIAL=y
++CONFIG_NULLDEV_SERIAL=y
++CONFIG_ZYNQ_QSPI=y
++CONFIG_USB=y
++CONFIG_USB_EHCI_HCD=y
++CONFIG_USB_ULPI_VIEWPORT=y
++CONFIG_USB_ULPI=y
++CONFIG_USB_STORAGE=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_MANUFACTURER="Analog Devices Inc."
++CONFIG_USB_GADGET_VENDOR_NUM=0x0456
++CONFIG_USB_GADGET_PRODUCT_NUM=0xb674
++CONFIG_USB_GADGET_VBUS_DRAW=500
++CONFIG_CI_UDC=y
++CONFIG_USB_GADGET_DOWNLOAD=y
++CONFIG_SYS_TIMER_COUNTS_DOWN=y
++CONFIG_REGEX=y
++CONFIG_LIB_RAND=y
++# CONFIG_TOOLS_MKEFICAPSULE is not set
++CONFIG_CMD_ADI_HWREF=y
++CONFIG_SPI_FLASH_LOCK_ADI=y
++CONFIG_CMD_MMC=y
++CONFIG_CMD_FAT=y
++CONFIG_CMD_FS_GENERIC=y
++CONFIG_MMC_SDHCI=y
++CONFIG_MMC_SDHCI_ZYNQ=y
++CONFIG_ENV_OVERWRITE=y
++CONFIG_ADI_ENV_PRESERVE="ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus refclk_source compatible"
++CONFIG_ADI_DFU_FLUSH_ENV=y
++CONFIG_ADI_MODEBOOT_FROM_BOOTMODE=y
+diff --git a/include/configs/zynq_ant.h b/include/configs/zynq_ant.h
+new file mode 100644
+index 00000000..37adefa9
+--- /dev/null
++++ b/include/configs/zynq_ant.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Configuration for the MicroPhase ANTSDR E310 ("ant", also sold as the
++ * Hamgeek E310): Zynq 7020, AD9361/AD9363, 1 GiB DDR, console on UART1,
++ * Marvell 88E1512 RGMII PHY on the PS GEM0, Winbond W25Q256 QSPI flash.
++ */
++
++#ifndef __CONFIG_ZYNQ_ANT_H
++#define __CONFIG_ZYNQ_ANT_H
++
++#define ANTSDR_TARGET		"ant"
++#define ANTSDR_LED_GPIO		15
++
++/*
++ * No fixed ethaddr: CONFIG_ADI_ETHADDR_FROM_FLASH_UID derives one from the
++ * unique ID of the flash when the environment has none.
++ */
++
++#include <configs/zynq_antsdr.h>
++
++#endif /* __CONFIG_ZYNQ_ANT_H */
+diff --git a/include/configs/zynq_antsdr.h b/include/configs/zynq_antsdr.h
+new file mode 100644
+index 00000000..8af3e418
+--- /dev/null
++++ b/include/configs/zynq_antsdr.h
+@@ -0,0 +1,234 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Common configuration for the MicroPhase ANTSDR boards (E310 "ant",
++ * E200, E310 v2). Derived from zynq_pluto_sdr.h of the same tree.
++ *
++ * The per-board header defines, before including this file:
++ *   ANTSDR_TARGET     firmware target name (ant, e200, e310v2)
++ *   ANTSDR_LED_GPIO   MIO number of the status LED used during DFU
++ *   ANTSDR_ETHADDR    optional: "ethaddr=xx:xx:xx:xx:xx:xx\0" or ""
++ */
++
++#ifndef __CONFIG_ZYNQ_ANTSDR_H
++#define __CONFIG_ZYNQ_ANTSDR_H
++
++#if !defined(ANTSDR_TARGET) || !defined(ANTSDR_LED_GPIO)
++#error "include the per-board zynq_<target>.h, not zynq_antsdr.h"
++#endif
++
++#ifndef ANTSDR_ETHADDR
++#define ANTSDR_ETHADDR ""
++#endif
++
++#include <linux/stringify.h>
++
++/* Model of the Linux device tree in the FIT (zynq-<target>.dts) */
++#define ANTSDR_MODEL "Analog Devices ANTSDR Rev.C (Z7020/AD9363)"
++
++/*
++ * Version of the default environment below. misc_init_r() resets the saved
++ * environment when its env_version differs, keeping the variables listed
++ * in CONFIG_ADI_ENV_PRESERVE. The factory (MicroPhase, u-boot-xlnx based)
++ * environment has no env_version, so the first start of this U-Boot
++ * performs that reset.
++ */
++#define ADI_ENV_VERSION "antsdr-1"
++
++#define DFU_ALT_INFO_RAM \
++	"dfu_ram_info=" \
++	"setenv dfu_alt_info " \
++	"dummy.dfu ram 0 0\\\\;" \
++	"firmware.dfu ram ${fit_load_address} 0x1E00000\0" \
++	"dfu_ram=echo Entering DFU RAM mode ... && run dfu_ram_info && dfu 0 ram 0\0" \
++	"thor_ram=run dfu_ram_info && thordown 0 ram 0\0"
++
++/*
++ * dfu_sf_lock / dfu_sf_unlock replace the "sf protect ... && run dfu_sf"
++ * chains of the PlutoSDR scripts: the Winbond W25Q256 of these boards has
++ * no lock support in the SPI NOR core, "sf protect" fails there and the
++ * "&&" chain would never reach DFU.
++ */
++#define DFU_ALT_INFO_SF \
++	"dfu_sf_info=" \
++	"setenv dfu_alt_info " \
++	"boot.dfu raw 0x0 0x100000\\\\;" \
++	"firmware.dfu raw 0x200000 0x1E00000\\\\;" \
++	"uboot-extra-env.dfu raw 0xFF000 0x1000\\\\;" \
++	"uboot-env.dfu raw 0x100000 0x20000\\\\;" \
++	"spare.dfu raw 0x120000 0xE0000\0" \
++	"dfu_sf=gpio set " __stringify(ANTSDR_LED_GPIO) ";setenv silent;echo Entering DFU SF mode ... && run dfu_sf_info && dfu 0 sf 0:0:40000000:0 && if test -n ${dfu_alt_num} && test ${dfu_alt_num} = 1; " \
++	"then setenv fit_size ${filesize} && setenv dfu_alt_num && env save; fi;gpio clear " __stringify(ANTSDR_LED_GPIO) ";\0" \
++	"dfu_sf_lock=sf protect lock 0 100000; run dfu_sf\0" \
++	"dfu_sf_unlock=sf protect unlock 0 100000; run dfu_sf\0"
++
++/*
++ * MIO14 push button (low = pressed) held at power-up: DFU SF mode, as on the
++ * PlutoSDR. Only on boards that have the button (ADI_FACTORY_RESET_BUTTON);
++ * on the E200 MIO14 is no button and MicroPhase disabled its use.
++ */
++#ifdef CONFIG_ADI_FACTORY_RESET_BUTTON
++#define ANTSDR_BUTTON_DFU \
++	"test -n $PlutoRevA || gpio input 14 && setenv silent && sf probe && run dfu_sf_lock;  "
++#else
++#define ANTSDR_BUTTON_DFU ""
++#endif
++
++#define ANTSDR_BOOTARGS \
++	"setenv bootargs console=ttyPS0,115200 maxcpus=${maxcpus} rootfstype=ramfs root=/dev/ram0 rw "
++
++#define CFG_EXTRA_ENV_SETTINGS \
++	"env_version=" ADI_ENV_VERSION "\0" \
++	"modeboot=qspiboot\0" \
++	ANTSDR_ETHADDR \
++	"ipaddr=192.168.2.1\0" \
++	"ipaddr_host=192.168.2.10\0" \
++	"netmask=255.255.255.0\0" \
++	"kernel_image=uImage\0" \
++	"fit_image=" ANTSDR_TARGET ".itb\0" \
++	"fit_load_address=0x2080000\0" \
++	"fit_config=config@0\0" \
++	"extraenv_load_address=0x207E000\0" \
++	"ramdisk_image=uramdisk.image.gz\0" \
++	"ramdisk_load_address=0x4000000\0" \
++	"devicetree_image=devicetree.dtb\0" \
++	"devicetree_load_address=0x2000000\0" \
++	"bitstream_image=system.bit.bin\0" \
++	"boot_image=BOOT.bin\0" \
++	"loadbit_addr=0x100000\0" \
++	"loadbootenv_addr=0x2000000\0" \
++	"fit_size=0x1E00000\0" \
++	"devicetree_size=0x20000\0" \
++	"ramdisk_size=0x400000\0" \
++	"bitstream_size=0x400000\0" \
++	"boot_size=0xF00000\0" \
++	"fdt_high=0x20000000\0" \
++	"initrd_high=0x20000000\0" \
++	"bootenv=uEnv.txt\0" \
++	"maxcpus=1\0" \
++	"clear_reset_cause=mw f8000008 df0d && mw f8000258 00400000 && mw f8000004 767b\0" \
++	"mode=1r1t\0" \
++	"adi_loadvals_antsdr=if test -n \"${ad936x_ext_refclk}\" && test ! -n \"${ad936x_skip_ext_refclk}\"; then " \
++			"fdt set /clocks/clock@0 clock-frequency ${ad936x_ext_refclk}; " \
++		"fi; " \
++		"if test -n \"${ad936x_ext_refclk_override}\"; then " \
++			"fdt set /clocks/clock@0 clock-frequency ${ad936x_ext_refclk_override}; " \
++		"fi; " \
++		"if test -n \"${attr_val}\" && test ! \"${attr_val}\" = \"ad9361\" && test ! \"${attr_val}\" = \"ad9363a\" && test ! \"${attr_val}\" = \"ad9364\"; then " \
++			"setenv attr_val ad9363a; " \
++			"saveenv; " \
++		"fi; " \
++		"if test -n \"${mode}\" && test ! \"${mode}\" = \"1r1t\" && test ! \"${mode}\" = \"2r2t\"; then " \
++			"setenv mode 1r1t; " \
++			"saveenv; " \
++		"fi; " \
++		"if test -n \"${attr_name}\" && test -n \"${attr_val}\"; then " \
++			"fdt set /amba/spi@e0006000/ad9361-phy@0 ${attr_name} ${attr_val} || fdt set /axi/spi@e0006000/ad9361-phy@0 ${attr_name} ${attr_val}; " \
++		"fi; " \
++		"if test \"${mode}\" = \"1r1t\"; then " \
++			"fdt rm /amba/spi@e0006000/ad9361-phy@0 adi,2rx-2tx-mode-enable || fdt rm /axi/spi@e0006000/ad9361-phy@0 adi,2rx-2tx-mode-enable; " \
++			"fdt set /fpga-axi/cf-ad9361-dds-core-lpc@79024000 compatible adi,axi-ad9364-dds-6.00.a; " \
++		"fi; " \
++		"if test -n \"${attr_val}\" && test \"${attr_val}\" = \"ad9364\"; then " \
++			"fdt set /fpga-axi/cf-ad9361-dds-core-lpc@79024000 compatible adi,axi-ad9364-dds-6.00.a; " \
++			"if test ! \"${mode}\" = \"1r1t\"; then " \
++				"fdt rm /amba/spi@e0006000/ad9361-phy@0 adi,2rx-2tx-mode-enable || fdt rm /axi/spi@e0006000/ad9361-phy@0 adi,2rx-2tx-mode-enable; " \
++				"setenv mode 1r1t; " \
++				"saveenv; " \
++			"fi; " \
++		"fi; \0" \
++	"adi_loadvals=fdt addr ${fit_load_address} && fdt get value fdt_choosen /configurations/${fit_config}/ fdt && " \
++		"fdt get addr fdtaddr /images/${fdt_choosen} data && fdt addr ${fdtaddr}; " \
++		"fdt get value model / model; " \
++		"if test \"${model}\" = \"" ANTSDR_MODEL "\"; then " \
++			"run adi_loadvals_antsdr; " \
++		"fi; \0" \
++	"qspiboot_extraenv=sf read ${extraenv_load_address} 0xFF000 0x1000 && " \
++		"env import -c ${extraenv_load_address} 0x1000 || true \0" \
++	"read_sf=sf probe && run qspiboot_extraenv && " \
++		"sf read ${fit_load_address} 0x200000 ${fit_size} && " \
++		"iminfo ${fit_load_address} || " \
++		"sf read ${fit_load_address} 0x200000 0x1E00000; \0" \
++	"ramboot_verbose=adi_hwref;echo Copying Linux from DFU to RAM... && " \
++		"run dfu_ram;" \
++		"if run adi_loadvals; then " \
++		"echo Loaded AD936x refclk frequency and model into devicetree; " \
++		"fi; " \
++		"envversion;" ANTSDR_BOOTARGS "earlyprintk clk_ignore_unused uboot=\"${uboot-version}\" && " \
++		"bootm ${fit_load_address}#${fit_config}\0" \
++	"qspiboot_verbose=adi_hwref;echo Copying Linux from QSPI flash to RAM... && " \
++		"run read_sf && " \
++		"if run adi_loadvals; then " \
++		"echo Loaded AD936x refclk frequency and model into devicetree; " \
++		"fi; " \
++		"envversion;" ANTSDR_BOOTARGS "earlyprintk clk_ignore_unused uboot=\"${uboot-version}\" && " \
++		"bootm ${fit_load_address}#${fit_config} || echo BOOT failed entering DFU mode ... && run dfu_sf \0" \
++	"qspiboot=setenv silent 1;adi_hwref;" ANTSDR_BUTTON_DFU \
++		"setenv silent;" \
++		"itest *f8000258 == 480003 && run clear_reset_cause && run dfu_sf; " \
++		"itest *f8000258 == 480007 && run clear_reset_cause && run ramboot_verbose; " \
++		"itest *f8000258 == 480006 && run clear_reset_cause && run qspiboot_verbose; " \
++		"itest *f8000258 == 480002 && run clear_reset_cause && exit; " \
++		"echo Booting silently && setenv silent 1; " \
++		"run read_sf && run adi_loadvals; " \
++		"envversion;" ANTSDR_BOOTARGS "quiet loglevel=4 clk_ignore_unused uboot=\"${uboot-version}\" && " \
++		"bootm ${fit_load_address}#${fit_config} || setenv silent;echo BOOT failed entering DFU mode ... && run dfu_sf_lock \0" \
++	"jtagboot=env default -a;sf probe && run dfu_sf_unlock; \0" \
++	"loadbootenv=load mmc 0 ${loadbootenv_addr} ${bootenv}\0" \
++	"importbootenv=echo Importing environment from SD ...; " \
++		"env import -t ${loadbootenv_addr} ${filesize}\0" \
++	"uenvboot=" \
++		"if run loadbootenv; then " \
++			"echo Loaded environment from ${bootenv}; " \
++			"run importbootenv; " \
++		"fi; " \
++		"if test -n $uenvcmd; then " \
++			"echo Running uenvcmd ...; " \
++			"run uenvcmd; " \
++		"fi\0" \
++	"sdboot=if mmcinfo; then " \
++			"run uenvboot; " \
++			"echo Copying Linux from SD to RAM... ; " \
++			"if load mmc 0 ${fit_load_address} ${fit_image}; then " \
++				"adi_hwref; " \
++				"if run adi_loadvals; then " \
++				"echo Loaded AD936x refclk frequency and model into devicetree; " \
++				"fi; " \
++				"envversion;" ANTSDR_BOOTARGS "earlyprintk clk_ignore_unused uboot=\"${uboot-version}\" && " \
++				"bootm ${fit_load_address}#${fit_config}; " \
++			"fi; " \
++			"load mmc 0 ${fit_load_address} ${kernel_image} && " \
++			"load mmc 0 ${devicetree_load_address} ${devicetree_image} && " \
++			"load mmc 0 ${ramdisk_load_address} ${ramdisk_image} && " \
++			"bootm ${fit_load_address} ${ramdisk_load_address} ${devicetree_load_address}; " \
++		"fi\0" \
++	"loaddfu=if mmc rescan && sf probe; then " \
++			"if fatload mmc 0 ${fit_load_address} boot.dfu && itest ${filesize} -le 0xFF000; then " \
++				"echo Writing boot.dfu to flash ...; " \
++				"sf update ${fit_load_address} 0x0 ${filesize}; " \
++			"fi; " \
++			"if fatload mmc 0 ${fit_load_address} " ANTSDR_TARGET ".dfu && itest ${filesize} -le 0x1E00000; then " \
++				"echo Writing " ANTSDR_TARGET ".dfu to flash ...; " \
++				"sf update ${fit_load_address} 0x200000 ${filesize} && setenv fit_size ${filesize}; " \
++			"fi; " \
++			"if fatload mmc 0 ${fit_load_address} uboot-env.dfu; then " \
++				"echo Writing uboot-env.dfu to flash ...; " \
++				"sf update ${fit_load_address} 0x100000 0x20000; " \
++			"else " \
++				"saveenv; " \
++			"fi; " \
++			"echo Done. Select QSPI boot and power cycle the board.; " \
++		"fi\0" \
++	"usbboot=if usb start; then " \
++			"run uenvboot; " \
++			"echo Copying Linux from USB to RAM... && " \
++			"load usb 0 ${fit_load_address} ${kernel_image} && " \
++			"load usb 0 ${devicetree_load_address} ${devicetree_image} && " \
++			"load usb 0 ${ramdisk_load_address} ${ramdisk_image} && " \
++			"bootm ${fit_load_address} ${ramdisk_load_address} ${devicetree_load_address}; " \
++		"fi\0" \
++	DFU_ALT_INFO_RAM \
++	DFU_ALT_INFO_SF
++
++#include <configs/zynq-common.h>
++
++#endif /* __CONFIG_ZYNQ_ANTSDR_H */
+diff --git a/include/configs/zynq_e200.h b/include/configs/zynq_e200.h
+new file mode 100644
+index 00000000..3a7c8741
+--- /dev/null
++++ b/include/configs/zynq_e200.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Configuration for the MicroPhase ANTSDR E200: Zynq 7020, AD9363,
++ * 512 MiB DDR, console on UART0, Ethernet through a GMII-to-RGMII bridge
++ * in the PL (no Ethernet in U-Boot).
++ */
++
++#ifndef __CONFIG_ZYNQ_E200_H
++#define __CONFIG_ZYNQ_E200_H
++
++#define ANTSDR_TARGET		"e200"
++#define ANTSDR_LED_GPIO		0
++#define ANTSDR_ETHADDR		"ethaddr=00:0a:35:00:01:22\0"
++
++#include <configs/zynq_antsdr.h>
++
++#endif /* __CONFIG_ZYNQ_E200_H */
+diff --git a/include/configs/zynq_e310v2.h b/include/configs/zynq_e310v2.h
+new file mode 100644
+index 00000000..9de797c3
+--- /dev/null
++++ b/include/configs/zynq_e310v2.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Configuration for the MicroPhase ANTSDR E310 v2 ("E316"): Zynq 7020,
++ * AD9363, 1 GiB DDR, console on UART1, Ethernet through a GMII-to-RGMII
++ * bridge in the PL (no Ethernet in U-Boot).
++ */
++
++#ifndef __CONFIG_ZYNQ_E310V2_H
++#define __CONFIG_ZYNQ_E310V2_H
++
++#define ANTSDR_TARGET		"e310v2"
++#define ANTSDR_LED_GPIO		15
++#define ANTSDR_ETHADDR		"ethaddr=00:0a:35:00:01:22\0"
++
++#include <configs/zynq_antsdr.h>
++
++#endif /* __CONFIG_ZYNQ_E310V2_H */

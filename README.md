@@ -1,35 +1,47 @@
-# antsdr-fw-patch — `ant` (ANTSDR E310) on plutosdr-fw v0.40
+# antsdr-fw-patch — ANTSDR E310 / E200 / E310v2 on plutosdr-fw v0.40
 
 Fork of [MicroPhase/antsdr-fw-patch](https://github.com/MicroPhase/antsdr-fw-patch).
-This branch ports the **`ant`** target (ANTSDR E310 and its clones, Zynq 7020 + AD9361,
-Marvell 88E1512 Ethernet) to **plutosdr-fw v0.40**:
+This branch ports the three MicroPhase targets to **plutosdr-fw v0.40**:
+`ant` (ANTSDR E310 and its clones, Zynq 7020 + AD9361, Marvell 88E1512 Ethernet),
+`e200` and `e310v2`.
 
-| component | this branch |
-|---|---|
-| plutosdr-fw | v0.40 |
-| Linux | 6.12.77 |
-| rootfs | buildroot + br2-external, as in plutosdr-fw v0.40 |
-| bitstream | **reused from the MicroPhase v0.39 release** (see below) |
-| bootloader | **not ported**, boards keep the one they have |
+| component | this branch | state |
+|---|---|---|
+| plutosdr-fw | v0.40 | |
+| Linux | 6.12.77 | `ant` runs on hardware; `e200`, `e310v2` build only |
+| rootfs | buildroot + br2-external, as in plutosdr-fw v0.40 | same |
+| U-Boot | 2025.01 (the v0.40 tree), `zynq_{ant,e200,e310v2}_defconfig` | **builds; not yet run on any board** |
+| HDL | `hdl_2026_r1`: `library/axi_vcxo_ctrl`, `projects/{ant,e200,e310v2}` | **rebased, never synthesized** |
+| bitstream | reused from the MicroPhase v0.39 release | works with the 6.12 drivers on `ant` |
 
-Tested on two Hamgeek E310 boards (sold as ANTSDR E310 clones, model string
-`Analog Devices ANTSDR Rev.C (Z7020/AD9363)`) with their factory U-Boot (`v0.20-PlutoSDR`):
-boot from QSPI, Ethernet 1 Gbit/s with DHCP, AD9361 probe, RX streaming and a DDS tone through
-the AD9361 digital loopback, firmware update over ssh from the running system, warm reboot
-with the image extending past the 16 MiB flash boundary.
+All three targets build from a clean clone with the steps below (firmware image, U-Boot
+and its default environment). Only `ant` was run on hardware: two Hamgeek E310 boards (sold
+as ANTSDR E310 clones, model string `Analog Devices ANTSDR Rev.C (Z7020-AD9361)`) with their
+factory U-Boot (`v0.20-PlutoSDR`): boot from QSPI, Ethernet 1 Gbit/s with DHCP, AD9361 probe,
+RX streaming, TX/RX over the air between the two boards (433.92 MHz and 2.45 GHz, both
+antenna ports), the VCXO DAC attribute, firmware update over ssh from the running system,
+warm reboot with the image extending past the 16 MiB flash boundary.
 
-## What is and is not ported
+## What is and is not verified
 
-- **Ported and tested:** Linux (device tree, defconfig, `ad5660_mp` driver, Winbond QSPI
-  extended-address handling), the root filesystem board files, the top-level build target.
-- **Not ported: HDL.** v0.40 moves to `hdl_2026_r1` / Vivado 2025.1. The MicroPhase HDL patch
-  is written for the v0.39 tree and was not rebased (no Vivado here to verify it). Build with
-  the `system_top.xsa` from the MicroPhase **v0.39** release (`ant.zip`, `build/system_top.xsa`).
-  The 6.12 drivers work with that bitstream (`axi_ad9361` 10.03, `axi_dds` 9.02).
-- **Not ported: U-Boot.** v0.40 replaces `u-boot-xlnx` with u-boot 2025.01. Only `mkimage`
-  is built from that tree; `boot.frm` / `uboot-env` are not produced for `ant`
-  (`FIRMWARE_ONLY` in `scripts/ant.mk`). Do not flash a Pluto bootloader to these boards.
-- **Other targets** (`e200`, `e310v2`) are not on this branch; use upstream for them.
+- **Linux, rootfs, top-level build: verified on `ant` hardware.** Device trees, defconfigs,
+  the `ad5660_mp` and `mpiio` drivers, Winbond QSPI extended-address handling, board files.
+  No `e200` or `e310v2` board was available: those two are compile-tested only.
+- **U-Boot: builds for all three targets, not run on hardware.** The port keeps the per-board
+  variables when the environment version changes (`CONFIG_ADI_ENV_PRESERVE`), takes
+  `modeboot` from the boot-mode pins as v0.39 did, and leaves the Pluto factory-reset button
+  (MIO14) disabled. `make` without Vivado produces `u-boot.elf` and `uboot-env.dfu` only;
+  `boot.frm` / `boot.dfu` need the FSBL, i.e. Vivado/Vitis. **The boards tested here still run
+  their factory bootloader. Do not write `boot.frm` to a board unless you can recover it over
+  JTAG or by booting from SD.**
+- **HDL: rebased onto `hdl_2026_r1`, never built.** The block designs were compared
+  statement by statement with MicroPhase's originals and with the v0.39 hardware handoff
+  (same address map, interrupts, PS7 parameters), but no Vivado 2025.1 run was made: synthesis,
+  timing and the resulting bitstream are untested. One deliberate difference from the v0.39
+  bitstream: the TDD / DMA-sync wiring follows the current upstream `pluto` project. Until
+  someone builds it, use the `system_top.xsa` of the MicroPhase **v0.39** release
+  (`<target>.zip`, `build/system_top.xsa`); the 6.12 drivers work with that bitstream on `ant`
+  (`axi_ad9361` 10.03, `axi_dds` 9.02).
 
 ## Fixes over the upstream patch
 
@@ -53,8 +65,12 @@ with the image extending past the 16 MiB flash boundary.
 
 ## Known issues / not tested
 
-- RF was only checked through the AD9361 digital loopback, not over the air; the external
-  band-control GPIOs were not exercised.
+- `e200` and `e310v2`: nothing was run on hardware (Ethernet through the gmii-to-rgmii
+  bridge, USB, GPS UART, EEPROM, `mpiio`).
+- The external band-control GPIOs were not exercised.
+- No device tree describes the `axi_tdd` core of the bitstream (as in the MicroPhase patch).
+- `update_from_github.sh` on the board is inherited from Pluto and would fetch ADI's Pluto
+  firmware: do not use it on these boards.
 - USB: the ULPI PHY and the gadget come up, but no host was connected. The mass-storage
   update path and USB networking are untested.
 - The image is close to 16 MB. It works with the factory U-Boot of the tested boards, which
@@ -74,14 +90,19 @@ git clone -b v0.40-hamgeek https://github.com/hartmanfrost/antsdr-fw-patch.git
 cd antsdr-fw-patch
 git submodule update --init --depth 1
 git -C plutosdr-fw submodule update --init --depth 1   # not --recursive: u-boot's nested submodule has no URL
-sh patch.sh ant
+sh patch.sh ant        # or e200, e310v2; the patch set adds all three boards
 
 cd plutosdr-fw
 # as root add: export FORCE_UNSAFE_CONFIGURE=1
-make TARGET=ant XSA_FILE=/path/to/v0.39/ant/build/system_top.xsa SKIP_LEGAL=1 build/ant.frm build/ant.dfu
+make TARGET=ant XSA_FILE=/path/to/v0.39/ant/build/system_top.xsa SKIP_LEGAL=1 \
+  build/ant.frm build/ant.dfu build/uboot-env.dfu build/u-boot.elf
 ```
 
-Result: `build/ant.frm` (about 16 MB).
+Result: `build/ant.frm` (about 16 MB; `e310v2.frm` about 17.7 MB).
+
+With Vivado 2025.1 installed (`VIVADO_SETTINGS`), leaving out `XSA_FILE` builds the HDL
+project of the target as well, and the default goal also produces `boot.frm` / `boot.dfu`.
+That path is untested.
 
 ## Install
 
