@@ -65,6 +65,11 @@ warm reboot with the image extending past the 16 MiB flash boundary.
 
 ## Known issues / not tested
 
+- **A watchdog reset can leave the board dead until it is power-cycled.** Seen once on `ant`
+  with this image and the factory bootloader: the watchdog daemon was killed, the SWDT reset
+  the SoC and the board did not boot again (a normal `reboot` works). Cause not established;
+  the suspicion is the QSPI flash staying in the upper 16 MiB bank or 4-byte mode, which only
+  a power-on reset clears. Not checked whether the v0.39 image behaves the same.
 - `e200` and `e310v2`: nothing was run on hardware (Ethernet through the gmii-to-rgmii
   bridge, USB, GPS UART, EEPROM, `mpiio`).
 - The external band-control GPIOs were not exercised.
