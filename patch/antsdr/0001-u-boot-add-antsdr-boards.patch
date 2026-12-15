@@ -658,10 +658,10 @@ index b29dc54d..55f6293c 100644
  	}
 diff --git a/configs/zynq_ant_defconfig b/configs/zynq_ant_defconfig
 new file mode 100644
-index 00000000..502af226
+index 00000000..297bdb64
 --- /dev/null
 +++ b/configs/zynq_ant_defconfig
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +CONFIG_ARM=y
 +CONFIG_SPL_SYS_DCACHE_OFF=y
 +CONFIG_SYS_L2CACHE_OFF=y
@@ -790,6 +790,7 @@ index 00000000..502af226
 +CONFIG_PHY_MARVELL=y
 +CONFIG_ZYNQ_GEM=y
 +CONFIG_ADI_ETHADDR_FROM_FLASH_UID=y
++# CONFIG_ADI_FACTORY_RESET_BUTTON is not set
 diff --git a/configs/zynq_e200_defconfig b/configs/zynq_e200_defconfig
 new file mode 100644
 index 00000000..40ff51e9
@@ -920,10 +921,10 @@ index 00000000..40ff51e9
 +# CONFIG_ADI_FACTORY_RESET_BUTTON is not set
 diff --git a/configs/zynq_e310v2_defconfig b/configs/zynq_e310v2_defconfig
 new file mode 100644
-index 00000000..4bcb71e1
+index 00000000..2f4c003a
 --- /dev/null
 +++ b/configs/zynq_e310v2_defconfig
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,122 @@
 +CONFIG_ARM=y
 +CONFIG_SPL_SYS_DCACHE_OFF=y
 +CONFIG_SYS_L2CACHE_OFF=y
@@ -1045,6 +1046,7 @@ index 00000000..4bcb71e1
 +CONFIG_ADI_ENV_PRESERVE="ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus refclk_source compatible"
 +CONFIG_ADI_DFU_FLUSH_ENV=y
 +CONFIG_ADI_MODEBOOT_FROM_BOOTMODE=y
++# CONFIG_ADI_FACTORY_RESET_BUTTON is not set
 diff --git a/include/configs/zynq_ant.h b/include/configs/zynq_ant.h
 new file mode 100644
 index 00000000..37adefa9

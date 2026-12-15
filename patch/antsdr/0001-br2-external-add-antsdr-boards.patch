@@ -7471,7 +7471,7 @@ index 0000000..785482e
 +done
 diff --git a/board/adi/ant/update.sh b/board/adi/ant/update.sh
 new file mode 100644
-index 0000000..3a7fd78
+index 0000000..79819e1
 --- /dev/null
 +++ b/board/adi/ant/update.sh
 @@ -0,0 +1,284 @@
@@ -7643,7 +7643,7 @@ index 0000000..3a7fd78
 +			# boot.frm carries the default environment of the new u-boot:
 +			# keep the per-board settings (same list as CONFIG_ADI_ENV_PRESERVE)
 +			: > /opt/fw_keep.tmp
-+			for var in ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus; do
++			for var in ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus refclk_source compatible; do
 +				val=`fw_printenv -n $var 2> /dev/null` && echo "$var $val" >> /opt/fw_keep.tmp
 +			done
 +			dd if=/opt/boot.bin of=/dev/mtdblock0 bs=64k && dd if=/opt/u-boot-env.bin of=/dev/mtdblock1 bs=64k && { test ! -s /opt/fw_keep.tmp || fw_setenv -s /opt/fw_keep.tmp; } && do_reset=1 && touch /mnt/msd/BOOT_SUCCESS || touch /mnt/msd/BOOT_FAILED
@@ -16597,7 +16597,7 @@ index 0000000..785482e
 +done
 diff --git a/board/adi/e200/update.sh b/board/adi/e200/update.sh
 new file mode 100644
-index 0000000..3a7fd78
+index 0000000..79819e1
 --- /dev/null
 +++ b/board/adi/e200/update.sh
 @@ -0,0 +1,284 @@
@@ -16769,7 +16769,7 @@ index 0000000..3a7fd78
 +			# boot.frm carries the default environment of the new u-boot:
 +			# keep the per-board settings (same list as CONFIG_ADI_ENV_PRESERVE)
 +			: > /opt/fw_keep.tmp
-+			for var in ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus; do
++			for var in ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus refclk_source compatible; do
 +				val=`fw_printenv -n $var 2> /dev/null` && echo "$var $val" >> /opt/fw_keep.tmp
 +			done
 +			dd if=/opt/boot.bin of=/dev/mtdblock0 bs=64k && dd if=/opt/u-boot-env.bin of=/dev/mtdblock1 bs=64k && { test ! -s /opt/fw_keep.tmp || fw_setenv -s /opt/fw_keep.tmp; } && do_reset=1 && touch /mnt/msd/BOOT_SUCCESS || touch /mnt/msd/BOOT_FAILED
@@ -25723,7 +25723,7 @@ index 0000000..785482e
 +done
 diff --git a/board/adi/e310v2/update.sh b/board/adi/e310v2/update.sh
 new file mode 100644
-index 0000000..3a7fd78
+index 0000000..79819e1
 --- /dev/null
 +++ b/board/adi/e310v2/update.sh
 @@ -0,0 +1,284 @@
@@ -25895,7 +25895,7 @@ index 0000000..3a7fd78
 +			# boot.frm carries the default environment of the new u-boot:
 +			# keep the per-board settings (same list as CONFIG_ADI_ENV_PRESERVE)
 +			: > /opt/fw_keep.tmp
-+			for var in ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus; do
++			for var in ethaddr hostname ipaddr ipaddr_host netmask ipaddr_eth netmask_eth eth_gateway ssid_wlan pwd_wlan ipaddr_wlan xo_correction udc_handle_suspend usb_ethernet_mode iio_max_block_size fit_size attr_name attr_val mode ad936x_ext_refclk ad936x_ext_refclk_override ad936x_skip_ext_refclk maxcpus refclk_source compatible; do
 +				val=`fw_printenv -n $var 2> /dev/null` && echo "$var $val" >> /opt/fw_keep.tmp
 +			done
 +			dd if=/opt/boot.bin of=/dev/mtdblock0 bs=64k && dd if=/opt/u-boot-env.bin of=/dev/mtdblock1 bs=64k && { test ! -s /opt/fw_keep.tmp || fw_setenv -s /opt/fw_keep.tmp; } && do_reset=1 && touch /mnt/msd/BOOT_SUCCESS || touch /mnt/msd/BOOT_FAILED
