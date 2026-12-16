@@ -1,0 +1,27 @@
+diff --git a/scripts/create_fsbl_project.tcl b/scripts/create_fsbl_project.tcl
+index 4cbf1b7..08cf3d8 100644
+--- a/scripts/create_fsbl_project.tcl
++++ b/scripts/create_fsbl_project.tcl
+@@ -1,7 +1,15 @@
+-hsi open_hw_design build/system_top.xsa
+-set cpu_name [lindex [hsi get_cells -filter {IP_TYPE==PROCESSOR}] 0]
+-
+-setws ./build/sdk
+-app create -name fsbl -hw build/system_top.xsa -proc $cpu_name -os standalone -lang C -template {Zynq FSBL}
+-app config -name fsbl -set build-config release
+-app build -name fsbl
++# Build the Zynq FSBL headless, without the Vitis server.
++#
++# The upstream flow (setws + app create + app build) drives the Vitis "Unified"
++# workspace, which starts a long-running vitis-server (Eclipse/Java) backend.
++# That backend never comes up in a headless CI container and the build dies with
++# "Timeout while establishing a connection with Vitis". The classic HSI command
++# generate_app -compile builds the identical Zynq FSBL purely in Tcl, with no
++# server and no X display, so it works in CI.
++set hw [hsi::open_hw_design build/system_top.xsa]
++set cpu_name [lindex [hsi::get_cells -filter {IP_TYPE==PROCESSOR}] 0]
++set fsbl_dir build/sdk/fsbl/Release
++file mkdir $fsbl_dir
++hsi::generate_app -hw $hw -os standalone -proc $cpu_name -app zynq_fsbl -compile -dir $fsbl_dir
++# generate_app emits <dir>/executable.elf; the Makefile bootgen step expects fsbl.elf.
++file copy -force $fsbl_dir/executable.elf $fsbl_dir/fsbl.elf
